@@ -173,4 +173,4 @@ On Linux, **Just Do it!** uses an embedded `/dev/uinput` virtual keyboard to sen
 
 ## License
 
-[MIT](LICENSE)
+[AGPL-3.0](LICENSE)
