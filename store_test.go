@@ -133,3 +133,109 @@ func TestSampleSnippetsEnglishPhone(t *testing.T) {
 		t.Fatalf("Phone (example) sample snippet not found in %+v", sampleSnippets)
 	}
 }
+
+func TestSavePromptContainmentAndPermissions(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "prompts")
+	siblingDir := filepath.Join(parent, "prompts-evil")
+	if err := os.MkdirAll(siblingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	outside := filepath.Join(parent, "outside.md")
+	const sentinel = "do not overwrite"
+	if err := os.WriteFile(outside, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(siblingDir, "outside.md")
+	if err := os.WriteFile(sibling, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{
+		outside,
+		filepath.Join(dir, "..", "outside.md"),
+		sibling,
+		dir,
+	} {
+		if _, err := savePrompt(dir, bad, "Evil", "", "", "pwned"); err == nil {
+			t.Fatalf("expected savePrompt to reject existingPath %q outside %q", bad, dir)
+		}
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected rejected savePrompt not to create %q, err=%v", dir, err)
+	}
+	gotOutside, err := os.ReadFile(outside)
+	if err != nil || string(gotOutside) != sentinel {
+		t.Fatalf("outside file mutated: data=%q err=%v", gotOutside, err)
+	}
+
+	if !isPathInsideDir(dir, filepath.Join(dir, "..hidden.md")) {
+		t.Fatalf("expected filename starting with .. inside %q to be allowed", dir)
+	}
+
+	saved, err := savePrompt(dir, "", "Safe Prompt", "desc", "tag", "hello")
+	if err != nil {
+		t.Fatalf("savePrompt create: %v", err)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("prompts dir perm = %o, want 700", perm)
+	}
+	fileInfo, err := os.Stat(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("prompt file perm = %o, want 600", perm)
+	}
+
+	updated, err := savePrompt(dir, saved, "Safe Prompt", "updated", "tag", "hello again")
+	if err != nil || updated != saved {
+		t.Fatalf("savePrompt update: path=%q err=%v", updated, err)
+	}
+	fileInfo, err = os.Stat(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("updated prompt file perm = %o, want 600", perm)
+	}
+}
+
+func TestCommandsJSONPermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cfg")
+	path := filepath.Join(dir, "commands.json")
+
+	if err := saveCommand(path, 0, "Echo", "echo hi", ""); err != nil {
+		t.Fatalf("saveCommand: %v", err)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("commands dir perm = %o, want 700", perm)
+	}
+	fileInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("commands.json perm = %o, want 600", perm)
+	}
+
+	if err := deleteCommand(path, 1); err != nil {
+		t.Fatalf("deleteCommand: %v", err)
+	}
+	fileInfo, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("commands.json perm after delete = %o, want 600", perm)
+	}
+}

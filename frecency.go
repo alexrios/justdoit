@@ -111,7 +111,7 @@ func (s *frecencyStore) saveSnapshot(seq int64, snap map[string]usageRecord) err
 	if seq <= s.lastSavedSeq {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return err
 	}
 	if snap == nil {
@@ -123,7 +123,7 @@ func (s *frecencyStore) saveSnapshot(seq int64, snap map[string]usageRecord) err
 	}
 	data = append(data, '\n')
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, s.path); err != nil {

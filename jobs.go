@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	maxJobOutputBytes = 256 * 1024
-	maxRecentJobs     = 20
+	maxJobOutputBytes     = 256 * 1024
+	maxJobLogBytes        = 2 * 1024 * 1024
+	maxRecentJobs         = 20
+	jobLogTruncatedNotice = "\n# ... log truncated at 2 MiB ...\n"
 )
 
 type jobStatus int
@@ -282,11 +284,7 @@ func (j *job) record() jobRecord {
 }
 
 func defaultJobsLogDir() string {
-	cfgDir, err := os.UserConfigDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(cfgDir, "jdi", "logs", "jobs")
+	return filepath.Join(defaultConfigDir(), "logs", "jobs")
 }
 
 type jobManager struct {
@@ -297,7 +295,7 @@ type jobManager struct {
 	nextID       int
 	jobs         []*job // newest first
 	logDir       string
-	journal      io.Writer // defaults to os.Stderr (captured by systemd-journald)
+	journal      io.Writer // nil by default; opt-in via --log-jobs-to-stderr / JDI_LOG_JOBS_TO_STDERR
 	onUpdate     func()
 	onFinish     func(jobSnapshot)
 }
@@ -356,7 +354,13 @@ func (m *jobManager) loadHistory() {
 			}
 			dirty = true
 		}
-		out, truncated := readLogTail(r.LogPath, maxJobOutputBytes)
+		logPath := ""
+		var out []byte
+		var truncated bool
+		if isPathInsideDir(m.logDir, r.LogPath) {
+			logPath = r.LogPath
+			out, truncated = readLogTail(m.logDir, logPath, maxJobOutputBytes)
+		}
 		last := r.LastLine
 		if l := lastNonEmptyLineBytes(out); l != "" {
 			last = l
@@ -369,7 +373,7 @@ func (m *jobManager) loadHistory() {
 			startedAt:  r.StartedAt,
 			finishedAt: finished,
 			lastLine:   last,
-			logPath:    r.LogPath,
+			logPath:    logPath,
 		}
 		j.output.reset(out, truncated)
 		m.jobs = append(m.jobs, j)
@@ -388,8 +392,8 @@ func (m *jobManager) loadHistory() {
 	}
 }
 
-func readLogTail(path string, limit int) ([]byte, bool) {
-	if path == "" {
+func readLogTail(logDir, path string, limit int) ([]byte, bool) {
+	if !isPathInsideDir(logDir, path) {
 		return nil, false
 	}
 	f, err := os.Open(path)
@@ -435,7 +439,7 @@ func (m *jobManager) saveRecords(seq uint64, recs []jobRecord) {
 	if seq <= m.lastSavedSeq {
 		return
 	}
-	if err := os.MkdirAll(m.logDir, 0o755); err != nil {
+	if err := os.MkdirAll(m.logDir, 0o700); err != nil {
 		return
 	}
 	data, err := json.MarshalIndent(recs, "", "  ")
@@ -443,7 +447,7 @@ func (m *jobManager) saveRecords(seq uint64, recs []jobRecord) {
 		return
 	}
 	tmp := idxPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return
 	}
 	if err := os.Rename(tmp, idxPath); err != nil {
@@ -457,12 +461,12 @@ func (m *jobManager) openLogFile(id int, command string) (*os.File, string) {
 	if m.logDir == "" {
 		return nil, ""
 	}
-	if err := os.MkdirAll(m.logDir, 0o755); err != nil {
+	if err := os.MkdirAll(m.logDir, 0o700); err != nil {
 		return nil, ""
 	}
 	name := fmt.Sprintf("%03d-%s.log", id, slugify(firstWord(command)))
 	fullPath := filepath.Join(m.logDir, name)
-	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, ""
 	}
@@ -513,7 +517,7 @@ func (m *jobManager) start(command string) int {
 	journal := m.journal
 	m.mu.Unlock()
 
-	if removedLog != "" {
+	if removedLog != "" && isPathInsideDir(m.logDir, removedLog) {
 		_ = os.Remove(removedLog)
 	}
 	m.saveRecords(saveSeq, saveRecs)
@@ -536,7 +540,13 @@ func (m *jobManager) run(ctx context.Context, j *job, logFile *os.File) {
 
 	cmd := exec.CommandContext(ctx, "sh", "-c", j.command)
 	configureJobCmd(cmd)
-	w := &jobWriter{mgr: m, job: j, logFile: logFile, journal: m.journal}
+	var initialLogBytes int64
+	if logFile != nil {
+		if info, err := logFile.Stat(); err == nil {
+			initialLogBytes = info.Size()
+		}
+	}
+	w := &jobWriter{mgr: m, job: j, logFile: logFile, logBytes: initialLogBytes, journal: m.journal}
 	cmd.Stdout = w
 	cmd.Stderr = w
 
@@ -590,23 +600,37 @@ func (m *jobManager) run(ctx context.Context, j *job, logFile *os.File) {
 }
 
 type jobWriter struct {
-	mu       sync.Mutex
-	mgr      *jobManager
-	job      *job
-	logFile  *os.File
-	journal  io.Writer
-	lineBuf  string
-	lastPush time.Time
+	mu        sync.Mutex
+	mgr       *jobManager
+	job       *job
+	logFile   *os.File
+	logBytes  int64
+	logCapped bool
+	journal   io.Writer
+	lineBuf   string
+	lastPush  time.Time
 }
 
 func (w *jobWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
-	// Persist raw bytes directly to the job's log file.
-	if w.logFile != nil {
-		_, _ = w.logFile.Write(p)
+	// Persist raw bytes directly to the job's log file up to maxJobLogBytes.
+	if w.logFile != nil && !w.logCapped && len(p) > 0 {
+		remaining := maxJobLogBytes - w.logBytes
+		if remaining <= 0 {
+			w.logCapped = true
+			_, _ = io.WriteString(w.logFile, jobLogTruncatedNotice)
+		} else if int64(len(p)) <= remaining {
+			n, _ := w.logFile.Write(p)
+			w.logBytes += int64(n)
+		} else {
+			n, _ := w.logFile.Write(p[:remaining])
+			w.logBytes += int64(n)
+			w.logCapped = true
+			_, _ = io.WriteString(w.logFile, jobLogTruncatedNotice)
+		}
 	}
 
-	// Tee complete lines to journal (os.Stderr -> systemd-journald).
+	// Tee complete lines to journal when explicitly enabled.
 	if w.journal != nil {
 		w.lineBuf += string(p)
 		for {
@@ -704,7 +728,7 @@ func (m *jobManager) remove(id int) {
 		}
 	}
 	m.mu.Unlock()
-	if removedLog != "" {
+	if removedLog != "" && isPathInsideDir(m.logDir, removedLog) {
 		_ = os.Remove(removedLog)
 	}
 	if removed {

@@ -8,7 +8,7 @@
   {
     "id": "top-memory",
     "title": "Top Memory",
-    "command": "ps aux --sort=-%mem | head -n 10",
+    "command": "ps -eo pid,pcpu,pmem,comm | sort -k3 -rn | head -n 10",
     "description": "Show top 10 memory-consuming processes"
   },
   {

@@ -1,4 +1,4 @@
-module github.com/alexrios/jdi
+module github.com/alexrios/justdoit
 
 go 1.27.5
 

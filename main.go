@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -26,14 +27,15 @@ const (
 )
 
 type config struct {
-	dataDir      string
-	notesPath    string
-	promptsDir   string
-	sitesPath    string
-	commandsPath string
-	shortcut     string
-	showOnBoot   bool
-	hideOnBlur   bool
+	dataDir         string
+	notesPath       string
+	promptsDir      string
+	sitesPath       string
+	commandsPath    string
+	shortcut        string
+	showOnBoot      bool
+	hideOnBlur      bool
+	logJobsToStderr bool
 }
 
 type commandEditorState struct {
@@ -57,12 +59,13 @@ type promptEditorState struct {
 }
 
 type launcher struct {
-	cfg            config
-	win            *mygo.Window
-	tray           *mygo.Tray
-	quitting       bool
-	paste          pasteBackend
-	shortcutStatus string
+	cfg                  config
+	win                  *mygo.Window
+	tray                 *mygo.Tray
+	quitting             bool
+	openNewPromptOnReady bool
+	paste                pasteBackend
+	shortcutStatus       string
 
 	snippets       []entry
 	prompts        []entry
@@ -113,11 +116,15 @@ func newLauncher(cfg config) *launcher {
 		// Keep frecency state local to ~/.config/jdi/ so synced data_dir folders do not conflict.
 		statePath = defaultStatePath()
 	}
+	var journal io.Writer
+	if cfg.logJobsToStderr {
+		journal = os.Stderr
+	}
 	l := &launcher{
 		cfg:      cfg,
 		paste:    detectPasteBackend(),
 		icons:    map[string]*ui.Bitmap{},
-		jobs:     newJobManagerWithDir(defaultJobsLogDir(), os.Stderr),
+		jobs:     newJobManagerWithDir(defaultJobsLogDir(), journal),
 		frecency: newFrecencyStore(statePath),
 	}
 	if err := l.frecency.load(); err != nil {
@@ -139,14 +146,10 @@ func newLauncher(cfg config) *launcher {
 			if snap.Status == jobFailed {
 				title = fmt.Sprintf("Command failed (exit %d)", snap.ExitCode)
 			}
-			body := snap.Command
-			if snap.LastLine != "" {
-				body = snap.LastLine
-			}
 			mygo.NewNotification(mygo.NotificationOptions{
 				ID:     fmt.Sprintf("jdi-job-%d", snap.ID),
 				Title:  title,
-				Body:   body,
+				Body:   "Open jdi to view output.",
 				Silent: true,
 			}).Show()
 		}
@@ -160,6 +163,12 @@ func newLauncher(cfg config) *launcher {
 			go func() {
 				if err := l.paste.sendPaste(); err != nil {
 					log.Printf("auto-paste failed (%s): %v", l.paste.name, err)
+					mygo.NewNotification(mygo.NotificationOptions{
+						ID:     "jdi-clipboard",
+						Title:  "Auto-paste failed",
+						Body:   shortcutText("Copied to clipboard — press Ctrl+V to paste."),
+						Silent: true,
+					}).Show()
 				}
 			}()
 		} else {
@@ -698,6 +707,10 @@ func (l *launcher) ready() {
 	if l.cfg.showOnBoot {
 		l.show()
 	}
+	if l.openNewPromptOnReady {
+		l.openNewPromptOnReady = false
+		l.openNewPrompt()
+	}
 
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		mygo.GlobalShortcut.UnregisterAll()
@@ -823,14 +836,19 @@ func (l *launcher) toggle() {
 }
 
 func parseCommand(args []string) string {
-	for i, arg := range args {
-		if i == 0 && (arg == os.Args[0] || filepath.Base(arg) == "jdi") {
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		return arg
+	if len(args) > 0 && (args[0] == os.Args[0] || filepath.Base(args[0]) == "jdi") {
+		args = args[1:]
+	}
+	var cfg config
+	var settingsPath string
+	var showVersion bool
+	fs := newConfigFlagSet(&cfg, &settingsPath, &showVersion)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		return "toggle"
+	}
+	if rest := fs.Args(); len(rest) > 0 {
+		return rest[0]
 	}
 	return "toggle"
 }
@@ -1546,16 +1564,11 @@ func (l *launcher) footerBar(c *ui.Context, t *ui.Theme, surface ui.Color) {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "version" {
-		fmt.Printf("Just Do it! (jdi) %s\n", version)
-		return
-	}
-
-	cfg, showVersion, err := resolveConfig(os.Args[1:], os.Getenv)
+	cfg, cmd, showVersion, err := resolveConfig(os.Args[1:], os.LookupEnv)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if showVersion {
+	if showVersion || cmd == "version" {
 		fmt.Printf("Just Do it! (jdi) %s\n", version)
 		return
 	}
@@ -1565,7 +1578,22 @@ func main() {
 		os.Exit(0)
 	}
 
+	switch cmd {
+	case "":
+		// Normal startup (cfg.showOnBoot).
+	case "toggle", "show":
+		cfg.showOnBoot = true
+	case "new-prompt":
+		cfg.showOnBoot = true
+	case "hide", "reload", "quit":
+		fmt.Fprintln(os.Stderr, "jdi is not running")
+		return
+	}
+
 	app := newLauncher(cfg)
+	if cmd == "new-prompt" {
+		app.openNewPromptOnReady = true
+	}
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { app.quitting = true })

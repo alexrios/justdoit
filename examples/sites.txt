@@ -6,3 +6,4 @@ GitHub|https://github.com|Code hosting and pull requests
 GitHub Search|https://github.com/search?q=%s|Search repositories and code
 Go Packages|https://pkg.go.dev/search?q=%s|Search Go modules and docs
 MDN Web Docs|https://developer.mozilla.org/en-US/search?q=%s|HTML, CSS, and Web API docs
+Wikipedia|https://en.wikipedia.org/w/index.php?search={query}|Search Wikipedia articles

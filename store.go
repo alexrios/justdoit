@@ -239,7 +239,7 @@ func writeSavedCommands(path string, cmds []savedCommand) error {
 	}
 	data = append(data, '\n')
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -308,7 +308,7 @@ func saveCommand(path string, lineNum int, title, cmd, desc string) error {
 	if path == "" {
 		return errors.New("commands file path is not configured")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 
@@ -630,6 +630,27 @@ func slugify(s string) string {
 	return out
 }
 
+// isPathInsideDir reports whether path resolves strictly inside dir
+// after cleaning both paths as absolute paths.
+func isPathInsideDir(dir, path string) bool {
+	if dir == "" || path == "" {
+		return false
+	}
+	absDir, err := filepath.Abs(filepath.Clean(dir))
+	if err != nil {
+		return false
+	}
+	absPath, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absDir, absPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
 // savePrompt writes a prompt markdown file atomically.
 // If existingPath is non-empty and inside dir, it overwrites that file.
 func savePrompt(dir, existingPath, title, desc, tagsRaw, body string) (string, error) {
@@ -645,7 +666,10 @@ func savePrompt(dir, existingPath, title, desc, tagsRaw, body string) (string, e
 	if dir == "" {
 		return "", errors.New("prompts directory is not configured")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if existingPath != "" && !isPathInsideDir(dir, existingPath) {
+		return "", fmt.Errorf("prompt path %q is outside prompts directory %q", existingPath, dir)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 
@@ -676,7 +700,7 @@ func savePrompt(dir, existingPath, title, desc, tagsRaw, body string) (string, e
 	content.WriteByte('\n')
 
 	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content.String()), 0o644); err != nil {
+	if err := os.WriteFile(tmp, []byte(content.String()), 0o600); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmp, target); err != nil {

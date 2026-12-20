@@ -387,3 +387,195 @@ func TestJobsSaveRecordsConcurrent(t *testing.T) {
 		t.Fatalf("index.json len = %d, want %d", len(recs), n)
 	}
 }
+
+func TestJobsPermissionsAndDefaultDir(t *testing.T) {
+	wantDir := filepath.Join(defaultConfigDir(), "logs", "jobs")
+	if got := defaultJobsLogDir(); got != wantDir {
+		t.Fatalf("defaultJobsLogDir() = %q, want %q", got, wantDir)
+	}
+
+	dir := filepath.Join(t.TempDir(), "nested", "jobs")
+	m := newJobManagerWithDir(dir, nil)
+	id := m.start("echo perm-check")
+	snap := waitForJobFinish(t, m, id, 5*time.Second)
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat logDir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("logDir perm = %o, want 700", perm)
+	}
+	idxInfo, err := os.Stat(filepath.Join(dir, "index.json"))
+	if err != nil {
+		t.Fatalf("stat index.json: %v", err)
+	}
+	if perm := idxInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("index.json perm = %o, want 600", perm)
+	}
+	logInfo, err := os.Stat(snap.LogPath)
+	if err != nil {
+		t.Fatalf("stat log file: %v", err)
+	}
+	if perm := logInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("log file perm = %o, want 600", perm)
+	}
+}
+
+func TestJobsOnDiskLogCap(t *testing.T) {
+	t.Run("exact fit does not truncate", func(t *testing.T) {
+		dir := t.TempDir()
+		m := newJobManagerWithDir(dir, nil)
+		logPath := filepath.Join(dir, "exact.log")
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := &job{id: 1, command: "exact", status: jobRunning, logPath: logPath}
+		m.mu.Lock()
+		m.jobs = []*job{j}
+		m.mu.Unlock()
+
+		w := &jobWriter{mgr: m, job: j, logFile: f}
+		if _, err := w.Write(bytes.Repeat([]byte("X"), maxJobLogBytes)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) != maxJobLogBytes {
+			t.Fatalf("log len = %d, want %d", len(data), maxJobLogBytes)
+		}
+		if bytes.Contains(data, []byte(jobLogTruncatedNotice)) {
+			t.Fatal("exact fit log must not contain truncation notice")
+		}
+	})
+
+	t.Run("exceeds 2 MiB appends single notice", func(t *testing.T) {
+		dir := t.TempDir()
+		m := newJobManagerWithDir(dir, nil)
+		logPath := filepath.Join(dir, "capped.log")
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := &job{id: 1, command: "capped", status: jobRunning, logPath: logPath}
+		m.mu.Lock()
+		m.jobs = []*job{j}
+		m.mu.Unlock()
+
+		w := &jobWriter{mgr: m, job: j, logFile: f}
+		chunk := bytes.Repeat([]byte("A"), 64*1024)
+		for range (maxJobLogBytes / len(chunk)) + 4 {
+			if _, err := w.Write(chunk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sentinel := []byte("SHOULD-NOT-APPEAR-IN-LOG\n")
+		if _, err := w.Write(sentinel); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLen := maxJobLogBytes + len(jobLogTruncatedNotice)
+		if len(data) != wantLen {
+			t.Fatalf("log len = %d, want %d", len(data), wantLen)
+		}
+		if got := strings.Count(string(data), jobLogTruncatedNotice); got != 1 {
+			t.Fatalf("truncation notice count = %d, want 1", got)
+		}
+		if bytes.Contains(data, sentinel) {
+			t.Fatal("log file contains bytes written past cap")
+		}
+		snap, _ := m.get(1)
+		if !strings.Contains(snap.Output, string(sentinel)) {
+			t.Fatal("expected in-memory tail buffer to still keep sentinel")
+		}
+	})
+}
+
+func TestJobsReadLogTailContainment(t *testing.T) {
+	parent := t.TempDir()
+	logDir := filepath.Join(parent, "jobs")
+	siblingDir := filepath.Join(parent, "jobs-evil")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(siblingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	outside := filepath.Join(parent, "secret.log")
+	if err := os.WriteFile(outside, []byte("TOP-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(siblingDir, "secret.log")
+	if err := os.WriteFile(sibling, []byte("SIBLING-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(logDir, "001-ok.log")
+	if err := os.WriteFile(inside, []byte("ALLOWED-LOG"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"outside abs", outside},
+		{"dotdot traversal", filepath.Join(logDir, "..", "secret.log")},
+		{"sibling prefix", sibling},
+		{"logDir itself", logDir},
+	} {
+		if data, trunc := readLogTail(logDir, tc.path, 1024); data != nil || trunc {
+			t.Fatalf("%s: readLogTail(%q) = (%q, %v), want (nil, false)", tc.name, tc.path, data, trunc)
+		}
+	}
+
+	got, trunc := readLogTail(logDir, inside, 1024)
+	if string(got) != "ALLOWED-LOG" || trunc {
+		t.Fatalf("inside readLogTail = (%q, %v), want (ALLOWED-LOG, false)", got, trunc)
+	}
+
+	// Verify loadHistory ignores out-of-dir log paths and remove does not delete them.
+	recs := []jobRecord{{
+		ID:        9,
+		Command:   "tampered",
+		Status:    jobDone,
+		StartedAt: time.Now(),
+		LogPath:   outside,
+	}}
+	raw, err := json.Marshal(recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "index.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newJobManagerWithDir(logDir, nil)
+	snap, ok := m.get(9)
+	if !ok {
+		t.Fatal("expected tampered record to load metadata")
+	}
+	if snap.Output != "" || snap.LogPath != "" {
+		t.Fatalf("tampered record leaked outside path: output=%q logPath=%q", snap.Output, snap.LogPath)
+	}
+	m.remove(9)
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside file should not have been deleted: %v", err)
+	}
+}

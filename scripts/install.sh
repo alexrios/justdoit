@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="${JDI_REPO:-alexrios/jdi}"
+REPO="${JDI_REPO:-alexrios/justdoit}"
 INSTALL_DIR="${JDI_INSTALL_DIR:-$HOME/.local/bin}"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"

@@ -26,6 +26,9 @@ jobs:
       - name: Build (Linux amd64)
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/jdi-linux-amd64 .
 
+      - name: Build (Linux arm64)
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/jdi-linux-arm64 .
+
       - name: Build (macOS arm64)
         run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/jdi-darwin-arm64 .
 

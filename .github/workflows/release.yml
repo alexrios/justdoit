@@ -30,6 +30,7 @@ jobs:
         run: |
           mkdir -p dist
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/jdi-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/jdi-linux-arm64 .
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/jdi-darwin-arm64 .
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/jdi-darwin-amd64 .
 
@@ -57,6 +58,7 @@ jobs:
           fi
           VER="${VERSION#v}"
           SUM_LINUX="$(awk '$2 == "jdi-linux-amd64" { print $1 }' dist/checksums.txt)"
+          SUM_LINUX_ARM64="$(awk '$2 == "jdi-linux-arm64" { print $1 }' dist/checksums.txt)"
           SUM_DARWIN_ARM64="$(awk '$2 == "jdi-darwin-arm64" { print $1 }' dist/checksums.txt)"
           SUM_DARWIN_AMD64="$(awk '$2 == "jdi-darwin-amd64" { print $1 }' dist/checksums.txt)"
 
@@ -64,6 +66,7 @@ jobs:
           mkdir -p tap/Formula
           sed -e "s|version \"[^\"]*\"|version \"${VER}\"|" \
               -e "s|REPLACE_WITH_LINUX_AMD64_SHA256|${SUM_LINUX}|" \
+              -e "s|REPLACE_WITH_LINUX_ARM64_SHA256|${SUM_LINUX_ARM64}|" \
               -e "s|REPLACE_WITH_DARWIN_ARM64_SHA256|${SUM_DARWIN_ARM64}|" \
               -e "s|REPLACE_WITH_DARWIN_AMD64_SHA256|${SUM_DARWIN_AMD64}|" \
               packaging/homebrew/jdi.rb > tap/Formula/jdi.rb

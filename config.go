@@ -109,9 +109,19 @@ func applySettingsFile(cfg *config, path string, explicit map[string]bool) error
 			}
 		case "hide_on_blur":
 			if !explicit["hide-on-blur"] {
-				if b, err := strconv.ParseBool(unquoteTOML(val)); err == nil {
-					cfg.hideOnBlur = b
+				b, err := strconv.ParseBool(unquoteTOML(val))
+				if err != nil {
+					return fmt.Errorf("invalid boolean for %s: %q: %w", fullKey, val, err)
 				}
+				cfg.hideOnBlur = b
+			}
+		case "log_jobs_to_stderr":
+			if !explicit["log-jobs-to-stderr"] {
+				b, err := strconv.ParseBool(unquoteTOML(val))
+				if err != nil {
+					return fmt.Errorf("invalid boolean for %s: %q: %w", fullKey, val, err)
+				}
+				cfg.logJobsToStderr = b
 			}
 		}
 	}
@@ -153,20 +163,9 @@ func unquoteTOML(s string) string {
 	return s
 }
 
-// resolveConfig builds the effective config with precedence:
-// defaults (~/.config/jdi) < settings.toml < environment variables < CLI flags.
-func resolveConfig(args []string, getenv func(string) string) (config, bool, error) {
-	cfg := config{
-		dataDir:    defaultConfigDir(),
-		shortcut:   defaultBind,
-		hideOnBlur: true,
-	}
-
+func newConfigFlagSet(cfg *config, settingsPath *string, showVersion *bool) *flag.FlagSet {
 	fs := flag.NewFlagSet("jdi", flag.ContinueOnError)
-	var showVersion bool
-	var settingsPath string
-
-	fs.StringVar(&settingsPath, "config", defaultSettingsPath(), "Path to settings.toml configuration file")
+	fs.StringVar(settingsPath, "config", defaultSettingsPath(), "Path to settings.toml configuration file")
 	fs.StringVar(&cfg.dataDir, "data-dir", cfg.dataDir, "Base directory for notes.txt, prompts/, sites.txt, and commands.json")
 	fs.StringVar(&cfg.notesPath, "file", "", "Path to zmenu-compatible snippets file (Label|Value per line)")
 	fs.StringVar(&cfg.promptsDir, "prompts", "", "Directory of reusable prompt .md/.txt files")
@@ -175,14 +174,36 @@ func resolveConfig(args []string, getenv func(string) string) (config, bool, err
 	fs.StringVar(&cfg.shortcut, "shortcut", cfg.shortcut, "Global shortcut to register (empty to disable)")
 	fs.BoolVar(&cfg.showOnBoot, "show", false, "Show window immediately on startup")
 	fs.BoolVar(&cfg.hideOnBlur, "hide-on-blur", cfg.hideOnBlur, "Hide window when it loses focus")
-	fs.BoolVar(&showVersion, "version", false, "Print jdi version and exit")
-	fs.BoolVar(&showVersion, "v", false, "Print jdi version and exit")
+	fs.BoolVar(&cfg.logJobsToStderr, "log-jobs-to-stderr", cfg.logJobsToStderr, "Tee command job output lines to stderr")
+	fs.BoolVar(showVersion, "version", false, "Print jdi version and exit")
+	fs.BoolVar(showVersion, "v", false, "Print jdi version and exit")
+	return fs
+}
+
+// resolveConfig builds the effective config with precedence:
+// defaults (~/.config/jdi) < settings.toml < environment variables < CLI flags.
+// It returns the resolved config, first positional command (if any), whether
+// --version/-v was passed, and any error.
+func resolveConfig(args []string, lookupEnv func(string) (string, bool)) (config, string, bool, error) {
+	cfg := config{
+		dataDir:    defaultConfigDir(),
+		shortcut:   defaultBind,
+		hideOnBlur: true,
+	}
+
+	var showVersion bool
+	var settingsPath string
+	fs := newConfigFlagSet(&cfg, &settingsPath, &showVersion)
 
 	if err := fs.Parse(args); err != nil {
-		return cfg, false, err
+		return cfg, "", false, err
 	}
-	if showVersion {
-		return cfg, true, nil
+	cmd := ""
+	if rest := fs.Args(); len(rest) > 0 {
+		cmd = rest[0]
+	}
+	if showVersion || cmd == "version" {
+		return cfg, cmd, showVersion, nil
 	}
 
 	// Track which flags were explicitly supplied so they override env and settings.toml.
@@ -191,27 +212,40 @@ func resolveConfig(args []string, getenv func(string) string) (config, bool, err
 		explicit[f.Name] = true
 	})
 
-	// 1. Load settings.toml (ignore missing file if default path).
-	if envCfg := getenv("JDI_CONFIG"); envCfg != "" && !explicit["config"] {
+	// 1. Load settings.toml (ignore missing file only for default path).
+	configExplicit := explicit["config"]
+	if envCfg, ok := lookupEnv("JDI_CONFIG"); ok && envCfg != "" && !explicit["config"] {
 		settingsPath = expandPath(envCfg)
+		configExplicit = true
 	}
 	if settingsPath != "" {
-		if err := applySettingsFile(&cfg, settingsPath, explicit); err != nil && !os.IsNotExist(err) {
-			return cfg, false, fmt.Errorf("reading %s: %w", settingsPath, err)
+		if err := applySettingsFile(&cfg, settingsPath, explicit); err != nil {
+			if configExplicit || !os.IsNotExist(err) {
+				return cfg, "", false, fmt.Errorf("reading %s: %w", settingsPath, err)
+			}
 		}
 	}
 
 	// 2. Environment variables override settings.toml (unless overridden by CLI flag).
-	if v := getenv("JDI_DATA_DIR"); v != "" && !explicit["data-dir"] {
+	if v, ok := lookupEnv("JDI_DATA_DIR"); ok && v != "" && !explicit["data-dir"] {
 		cfg.dataDir = expandPath(v)
 	}
-	if v := getenv("JDI_SHORTCUT"); v != "" && !explicit["shortcut"] {
+	if v, ok := lookupEnv("JDI_SHORTCUT"); ok && !explicit["shortcut"] {
 		cfg.shortcut = v
 	}
-	if v := getenv("JDI_HIDE_ON_BLUR"); v != "" && !explicit["hide-on-blur"] {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.hideOnBlur = b
+	if v, ok := lookupEnv("JDI_HIDE_ON_BLUR"); ok && v != "" && !explicit["hide-on-blur"] {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return cfg, "", false, fmt.Errorf("invalid boolean for JDI_HIDE_ON_BLUR: %q: %w", v, err)
 		}
+		cfg.hideOnBlur = b
+	}
+	if v, ok := lookupEnv("JDI_LOG_JOBS_TO_STDERR"); ok && v != "" && !explicit["log-jobs-to-stderr"] {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return cfg, "", false, fmt.Errorf("invalid boolean for JDI_LOG_JOBS_TO_STDERR: %q: %w", v, err)
+		}
+		cfg.logJobsToStderr = b
 	}
 
 	// Derive individual paths from dataDir when not set explicitly.
@@ -233,16 +267,16 @@ func resolveConfig(args []string, getenv func(string) string) (config, bool, err
 	}
 
 	// Individual env vars always override settings.toml / dataDir, yield to explicit flags.
-	if v := getenv("JDI_FILE"); v != "" && !explicit["file"] {
+	if v, ok := lookupEnv("JDI_FILE"); ok && v != "" && !explicit["file"] {
 		cfg.notesPath = expandPath(v)
 	}
-	if v := getenv("JDI_PROMPTS_DIR"); v != "" && !explicit["prompts"] {
+	if v, ok := lookupEnv("JDI_PROMPTS_DIR"); ok && v != "" && !explicit["prompts"] {
 		cfg.promptsDir = expandPath(v)
 	}
-	if v := getenv("JDI_SITES_FILE"); v != "" && !explicit["sites"] {
+	if v, ok := lookupEnv("JDI_SITES_FILE"); ok && v != "" && !explicit["sites"] {
 		cfg.sitesPath = expandPath(v)
 	}
-	if v := getenv("JDI_COMMANDS_FILE"); v != "" && !explicit["commands"] {
+	if v, ok := lookupEnv("JDI_COMMANDS_FILE"); ok && v != "" && !explicit["commands"] {
 		cfg.commandsPath = expandPath(v)
 	}
 
@@ -251,5 +285,5 @@ func resolveConfig(args []string, getenv func(string) string) (config, bool, err
 	cfg.promptsDir = expandPath(cfg.promptsDir)
 	cfg.sitesPath = expandPath(cfg.sitesPath)
 	cfg.commandsPath = expandPath(cfg.commandsPath)
-	return cfg, false, nil
+	return cfg, cmd, false, nil
 }
