@@ -1,0 +1,6 @@
+# Saved commands for Just Do it! (jdi)
+# Format: Label|Command|Description
+
+Git Status|git status -sb|Quick compact repository status
+Top Memory|ps aux --sort=-%mem | head -n 10|Show top 10 memory-consuming processes
+Disk Usage|df -h|Human-readable filesystem free space

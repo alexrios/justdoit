@@ -1,0 +1,6 @@
+/jdi
+bin/
+build/
+.agents/
+AGENTS.md
+*.local

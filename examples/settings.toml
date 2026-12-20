@@ -1,0 +1,16 @@
+# Default configuration location: ~/.config/jdi/settings.toml
+# Precedence: defaults < settings.toml < environment variables < CLI flags
+
+[general]
+shortcut = "Ctrl+Alt+Space"
+hide_on_blur = true
+
+[paths]
+# Override the base directory (defaults to ~/.config/jdi)
+data_dir = "~/.config/jdi"
+
+# Or override individual files/directories:
+# notes_file = "~/Sync/notes.txt"
+# prompts_dir = "~/Sync/prompts"
+# sites_file = "~/Sync/sites.txt"
+# commands_file = "~/Sync/commands.txt"

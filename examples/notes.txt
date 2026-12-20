@@ -1,0 +1,8 @@
+# Snippets for Just Do it! (jdi)
+# Format: Label|Value  (copies Value only)
+# Plain lines copy the whole line.
+
+Email|alex@example.com
+Phone|+1 555-0199
+Address|742 Evergreen Terrace, Springfield
+Meeting Link|https://meet.example.com/daily-standup

@@ -1,0 +1,10 @@
+{
+  "name": "Just Do it!",
+  "identifier": "dev.alexrios.jdi",
+  "out": "build",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true
+    }
+  }
+}

@@ -1,0 +1,23 @@
+[tasks.build]
+description = "Build jdi binary"
+run = 'CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/jdi .'
+
+[tasks.run]
+description = "Build and launch jdi immediately"
+depends = ["build"]
+run = "./bin/jdi --show"
+
+[tasks.test]
+description = "Run unit and UI tests"
+run = "go test -count=1 ./..."
+
+[tasks.vet]
+description = "Run go vet and mygo vet"
+run = [
+  "go vet ./...",
+  "go tool mygo vet .",
+]
+
+[tasks.clean]
+description = "Remove build artifacts"
+run = "rm -rf bin build"
