@@ -10,7 +10,7 @@ hide_on_blur = true
 data_dir = "~/.config/jdi"
 
 # Or override individual files/directories:
-# notes_file = "~/Sync/notes.txt"
-# prompts_dir = "~/Sync/prompts"
-# sites_file = "~/Sync/sites.txt"
-# commands_file = "~/Sync/commands.txt"
+# notes_file = "~/notes/snippets.txt"
+# prompts_dir = "~/notes/prompts"
+# sites_file = "~/notes/sites.txt"
+# commands_file = "~/notes/commands.txt"
