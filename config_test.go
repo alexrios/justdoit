@@ -23,9 +23,9 @@ sites_file = "` + filepath.Join(dir, "custom-sites.txt") + `"
 	}
 
 	env := map[string]string{
-		"JDI_CONFIG":     cfgFile,
-		"JDI_FILE":       filepath.Join(dir, "env-notes.txt"),
-		"JDI_SHORTCUT":   "Ctrl+Shift+Space",
+		"JDI_CONFIG":       cfgFile,
+		"JDI_FILE":         filepath.Join(dir, "env-notes.txt"),
+		"JDI_SHORTCUT":     "Ctrl+Shift+Space",
 		"JDI_HIDE_ON_BLUR": "true",
 	}
 	getenv := func(k string) string { return env[k] }
@@ -51,7 +51,7 @@ sites_file = "` + filepath.Join(dir, "custom-sites.txt") + `"
 	if cfg.sitesPath != filepath.Join(dir, "custom-sites.txt") {
 		t.Fatalf("sitesPath = %q", cfg.sitesPath)
 	}
-	if cfg.commandsPath != filepath.Join(dir, "from-toml", "commands.txt") {
+	if cfg.commandsPath != filepath.Join(dir, "from-toml", "commands.json") {
 		t.Fatalf("commandsPath = %q", cfg.commandsPath)
 	}
 	if cfg.shortcut != "Ctrl+Shift+Space" {

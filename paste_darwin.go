@@ -32,4 +32,6 @@ func sendOsascriptPaste() error {
 	return nil
 }
 
+func warmUinput() {}
+
 func closeUinput() {}

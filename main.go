@@ -75,7 +75,9 @@ type launcher struct {
 	sitesSource    string
 	commandsSource string
 	loadingApps    bool
+	reloadGen      uint64
 	icons          map[string]*ui.Bitmap
+	frecency       *frecencyStore
 
 	jobs           *jobManager
 	activeJobID    int
@@ -106,16 +108,25 @@ type launcher struct {
 }
 
 func newLauncher(cfg config) *launcher {
+	statePath := ""
+	if cfg.dataDir != "" {
+		// Keep frecency state local to ~/.config/jdi/ so synced data_dir folders do not conflict.
+		statePath = defaultStatePath()
+	}
 	l := &launcher{
-		cfg:   cfg,
-		paste: detectPasteBackend(),
-		icons: map[string]*ui.Bitmap{},
-		jobs:  newJobManagerWithDir(defaultJobsLogDir(), os.Stderr),
+		cfg:      cfg,
+		paste:    detectPasteBackend(),
+		icons:    map[string]*ui.Bitmap{},
+		jobs:     newJobManagerWithDir(defaultJobsLogDir(), os.Stderr),
+		frecency: newFrecencyStore(statePath),
+	}
+	if err := l.frecency.load(); err != nil {
+		log.Printf("loading state.json: %v", err)
 	}
 	l.list.Selected = &l.chosen
 	l.jobs.onUpdate = func() {
-		if l.win != nil {
-			l.win.Update(func() {
+		if win := l.win; win != nil && win.IsVisible() {
+			win.Update(func() {
 				l.rebuildAll()
 				l.applyFilter()
 			})
@@ -191,12 +202,60 @@ func newLauncher(cfg config) *launcher {
 }
 
 func (l *launcher) reloadFiles() {
+	l.reloadGen++
 	l.snippets, l.snippetsSource = loadSnippets(l.cfg.notesPath)
 	l.prompts, l.promptsSource = loadPrompts(l.cfg.promptsDir)
 	l.sites, l.sitesSource = loadSites(l.cfg.sitesPath)
 	l.commands, l.commandsSource = loadCommands(l.cfg.commandsPath)
 	l.rebuildAll()
 	l.applyFilter()
+}
+
+func (l *launcher) reloadFilesAsync() {
+	if l.win == nil {
+		l.reloadFiles()
+		return
+	}
+	l.reloadGen++
+	gen := l.reloadGen
+	notesPath := l.cfg.notesPath
+	promptsDir := l.cfg.promptsDir
+	sitesPath := l.cfg.sitesPath
+	commandsPath := l.cfg.commandsPath
+	win := l.win
+	go func() {
+		snippets, snippetsSrc := loadSnippets(notesPath)
+		prompts, promptsSrc := loadPrompts(promptsDir)
+		sites, sitesSrc := loadSites(sitesPath)
+		commands, commandsSrc := loadCommands(commandsPath)
+		win.Update(func() {
+			if gen != l.reloadGen {
+				return
+			}
+			l.snippets, l.snippetsSource = snippets, snippetsSrc
+			l.prompts, l.promptsSource = prompts, promptsSrc
+			l.sites, l.sitesSource = sites, sitesSrc
+			l.commands, l.commandsSource = commands, commandsSrc
+			l.rebuildAll()
+			l.applyFilter()
+		})
+	}()
+}
+
+func (l *launcher) recordUsage(id string) {
+	if l.frecency == nil || id == "" {
+		return
+	}
+	seq, snap := l.frecency.record(id, time.Now())
+	if l.frecency.path == "" {
+		return
+	}
+	store := l.frecency
+	go func() {
+		if err := store.saveSnapshot(seq, snap); err != nil {
+			log.Printf("saving state.json: %v", err)
+		}
+	}()
 }
 
 func (l *launcher) rebuildAll() {
@@ -229,6 +288,9 @@ func (l *launcher) rebuildAll() {
 func (l *launcher) applyFilter() {
 	l.mode = viewMode(l.modeIdx)
 	l.filtered, l.effectiveMode = filterEntries(l.allEntries, l.mode, l.query)
+	if l.frecency != nil && strings.TrimSpace(l.query) == "" {
+		l.frecency.sortEntries(l.filtered, time.Now())
+	}
 	l.clampSelection()
 }
 
@@ -324,6 +386,10 @@ func (l *launcher) activate(autoPaste bool) {
 	e, ok := l.selectedEntry()
 	if !ok {
 		return
+	}
+	switch e.Kind {
+	case kindSnippet, kindPrompt, kindSite, kindCommand, kindApp:
+		l.recordUsage(e.ID)
 	}
 	switch e.Kind {
 	case kindApp:
@@ -627,6 +693,7 @@ func (l *launcher) ready() {
 	}
 
 	l.win = win
+	warmUinput()
 	l.setUpTray()
 	if l.cfg.showOnBoot {
 		l.show()
@@ -655,7 +722,7 @@ func (l *launcher) setUpTray() {
 			l.show()
 			l.openNewPrompt()
 		}},
-		{Label: "Reload Files", Click: func(*mygo.MenuItem, *mygo.Window) { l.reloadFiles() }},
+		{Label: "Reload Files", Click: func(*mygo.MenuItem, *mygo.Window) { l.reloadFilesAsync() }},
 		mygo.Separator(),
 		{Label: "Open at Login", Type: mygo.MenuItemCheckbox, ID: "login", Checked: mygo.App.OpenAtLogin(),
 			Click: func(it *mygo.MenuItem, _ *mygo.Window) {
@@ -725,14 +792,16 @@ func (l *launcher) show() {
 	l.editor = promptEditorState{}
 	l.query = ""
 	l.statusMsg = ""
-	l.reloadFiles()
-	l.loadAppsAsync()
+	l.rebuildAll()
+	l.applyFilter()
 	l.list.Choose(0)
 	l.list.ScrollTo(0, ui.Start)
 	l.input.Focus()
 	l.win.Show()
 	l.win.Focus()
 	l.win.Invalidate()
+	l.reloadFilesAsync()
+	l.loadAppsAsync()
 }
 
 func (l *launcher) hide() {
@@ -775,7 +844,7 @@ func (l *launcher) handleSecondInstance(args []string, _ string) {
 		case "hide":
 			l.hide()
 		case "reload":
-			l.reloadFiles()
+			l.reloadFilesAsync()
 			if l.win != nil {
 				l.win.Invalidate()
 			}
@@ -874,7 +943,7 @@ func (l *launcher) view(c *ui.Context) {
 			l.activate(true)
 		}
 		c.OnShortcut(ui.Cmd, ui.KeyN, l.openNewPrompt)
-		c.OnShortcut(ui.Cmd, ui.KeyR, l.reloadFiles)
+		c.OnShortcut(ui.Cmd, ui.KeyR, l.reloadFilesAsync)
 		c.OnShortcut(ui.Cmd, ui.KeyQ, mygo.App.Quit)
 	}
 
@@ -1474,476 +1543,6 @@ func (l *launcher) footerBar(c *ui.Context, t *ui.Theme, surface ui.Color) {
 			TextColor(t.TextMuted).
 			Shrink(0)
 	})
-}
-
-func (l *launcher) editorView(c *ui.Context, t *ui.Theme) {
-	if c.Shortcut(0, ui.KeyEscape) {
-		l.cancelEditor()
-	}
-	c.OnShortcut(ui.Cmd, ui.KeyEnter, l.saveEditor)
-
-	heading := "New Prompt"
-	if l.editor.editPath != "" {
-		heading = "Edit Prompt"
-	}
-
-	bg := t.Background
-	borderCol := t.Border
-	if !c.Preferences().ReduceTransparency && !c.Vibrancy() {
-		bg = t.Background.Alpha(0.78)
-		if t.Dark {
-			borderCol = ui.RGBA(255, 255, 255, 0.14)
-		}
-	}
-	ui.Column(c).
-		Fill().
-		Padding(16, 18).
-		Gap(10).
-		Background(bg).
-		Border(1, borderCol).
-		Radius(14).
-		Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, heading).FontSize(16).TextColor(t.Text)
-				ui.Spacer(c)
-				ui.Text(c, shortcutText("Esc Cancel  Ctrl+↵ Save")).FontSize(11).TextColor(t.TextMuted)
-			})
-			ui.Divider(c)
-
-			ui.Column(c).Gap(4).Children(func() {
-				ui.Text(c, "Title").FontSize(11).TextColor(t.TextMuted)
-				ui.TextInput(c, &l.editor.title).
-					Bind(&l.editorTitle).
-					FillWidth().
-					Placeholder("e.g. Code Review (Concise)").
-					Label("Prompt title")
-			})
-
-			ui.Row(c).Gap(10).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-					ui.Text(c, "Description (optional)").FontSize(11).TextColor(t.TextMuted)
-					ui.TextInput(c, &l.editor.desc).
-						FillWidth().
-						Placeholder("Short subtitle shown in results").
-						Label("Prompt description")
-				})
-				ui.Column(c).Width(220).Shrink(0).Gap(4).Children(func() {
-					ui.Text(c, "Tags (comma-separated)").FontSize(11).TextColor(t.TextMuted)
-					ui.TextInput(c, &l.editor.tags).
-						FillWidth().
-						Placeholder("code, review").
-						Label("Prompt tags")
-				})
-			})
-
-			ui.Column(c).Grow(1).MinHeight(0).Gap(4).Children(func() {
-				ui.Text(c, "Prompt text").FontSize(11).TextColor(t.TextMuted)
-				ui.TextArea(c, &l.editor.body).
-					Grow(1).
-					MinHeight(120).
-					FillWidth().
-					Placeholder("Write the reusable prompt text here…").
-					Label("Prompt body")
-			})
-
-			if l.editor.errMsg != "" {
-				ui.Text(c, l.editor.errMsg).FontSize(12).TextColor(t.Danger)
-			}
-
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "Saved to: "+l.cfg.promptsDir).FontSize(11).TextColor(t.TextMuted).SingleLine().Grow(1).MinWidth(0)
-				cancelBtn := ui.Button(c, "Cancel")
-				if cancelBtn.Clicked() {
-					l.cancelEditor()
-				}
-				saveBtn := ui.Button(c, "Save Prompt")
-				if saveBtn.Clicked() {
-					l.saveEditor()
-				}
-			})
-		})
-}
-
-func jobStatusColors(t *ui.Theme, s jobStatus) (bg, fg ui.Color) {
-	if t.Dark {
-		switch s {
-		case jobRunning:
-			return ui.RGBA(125, 211, 252, 0.16), ui.Hex("#7DD3FC")
-		case jobDone:
-			return ui.RGBA(134, 239, 172, 0.15), ui.Hex("#86EFAC")
-		case jobFailed:
-			return ui.RGBA(252, 165, 165, 0.16), ui.Hex("#FCA5A5")
-		case jobCanceled:
-			return ui.RGBA(245, 199, 126, 0.14), ui.Hex("#F5C77E")
-		}
-	} else {
-		switch s {
-		case jobRunning:
-			return ui.RGBA(2, 132, 199, 0.12), ui.Hex("#0369A1")
-		case jobDone:
-			return ui.RGBA(22, 163, 74, 0.12), ui.Hex("#166534")
-		case jobFailed:
-			return ui.RGBA(220, 38, 38, 0.12), ui.Hex("#991B1B")
-		case jobCanceled:
-			return ui.RGBA(217, 119, 6, 0.12), ui.Hex("#9A5B00")
-		}
-	}
-	return t.Surface, t.TextMuted
-}
-
-func (l *launcher) sendJobToBackground() {
-	l.activeJobID = 0
-	l.modeIdx = int(modeRun)
-	l.rebuildAll()
-	l.applyFilter()
-	l.input.Focus()
-}
-
-func (l *launcher) jobView(c *ui.Context, t *ui.Theme) {
-	snap, ok := l.jobs.get(l.activeJobID)
-	if !ok {
-		l.sendJobToBackground()
-		return
-	}
-
-	if c.Shortcut(0, ui.KeyEscape) {
-		l.sendJobToBackground()
-		return
-	}
-	if snap.Status == jobRunning && c.Shortcut(ui.Ctrl, ui.KeyC) {
-		l.jobs.cancel(snap.ID)
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyEnter) && snap.Output != "" {
-		if l.onCopy != nil {
-			l.onCopy(snap.Output)
-		}
-		l.statusMsg = "Copied output"
-	}
-
-	bg := t.Background
-	borderCol := t.Border
-	if !c.Preferences().ReduceTransparency && !c.Vibrancy() {
-		bg = t.Background.Alpha(0.78)
-		if t.Dark {
-			borderCol = ui.RGBA(255, 255, 255, 0.14)
-		}
-	}
-
-	badgeBg, badgeFg := jobStatusColors(t, snap.Status)
-	statusLabel := snap.Status.label()
-	if snap.Status == jobFailed {
-		statusLabel = fmt.Sprintf("Exit %d", snap.ExitCode)
-	}
-	elapsed := snap.elapsed(time.Now()).Truncate(100 * time.Millisecond).String()
-
-	ui.Column(c).
-		Fill().
-		Padding(16, 18).
-		Gap(10).
-		Background(bg).
-		Border(1, borderCol).
-		Radius(14).
-		Children(func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, iconTerminal).FontSize(16).TextColor(badgeFg).Shrink(0)
-				cmdEl := ui.Text(c, snap.Command).FontSize(14).TextColor(t.Text).SingleLine().Grow(1).MinWidth(0)
-				if cmdEl.Truncated() {
-					cmdEl.Tooltip(snap.Command)
-				}
-				ui.Text(c, elapsed).FontSize(11).TextColor(t.TextMuted).FontFeatures("tnum").Shrink(0)
-				ui.Text(c, statusLabel).
-					FontSize(10).
-					TextColor(badgeFg).
-					Background(badgeBg).
-					Padding(2, 7).
-					Radius(4).
-					Shrink(0)
-			})
-
-			ui.Divider(c)
-
-			outText := snap.Output
-			if outText == "" {
-				if snap.Status == jobRunning {
-					outText = "Running…"
-				} else {
-					outText = "(no output)"
-				}
-			}
-			ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-				ui.Text(c, outText).
-					FontSize(12).
-					LineHeight(1.45).
-					TextColor(t.Text).
-					Selectable().
-					FillWidth()
-			})
-
-			if snap.Truncated {
-				ui.Text(c, "Output truncated to last 256 KB. Full log: "+snap.LogPath).
-					FontSize(10).TextColor(t.TextMuted).Selectable().SingleLine()
-			} else if snap.LogPath != "" {
-				ui.Text(c, "Log: "+snap.LogPath).
-					FontSize(10).TextColor(t.TextMuted).Selectable().SingleLine()
-			}
-
-			ui.Divider(c)
-
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				hint := shortcutText("Esc Background  Ctrl+↵ Copy")
-				if snap.Status == jobRunning {
-					hint = shortcutText("Esc Background  Ctrl+C Stop  Ctrl+↵ Copy")
-				}
-				ui.Text(c, hint).FontSize(11).TextColor(t.TextMuted).Grow(1).MinWidth(0).SingleLine()
-
-				if snap.Output != "" {
-					copyBtn := ui.Button(c, "Copy Output")
-					if copyBtn.Clicked() {
-						if l.onCopy != nil {
-							l.onCopy(snap.Output)
-						}
-						l.statusMsg = "Copied output"
-					}
-				}
-				saveBtn := ui.Button(c, "Save")
-				if saveBtn.Clicked() {
-					l.openSaveCommand(snap.Command, snap.ID)
-				}
-
-				if snap.Status == jobRunning {
-					stopBtn := ui.Button(c, "Stop")
-					if stopBtn.Clicked() {
-						l.jobs.cancel(snap.ID)
-					}
-					bgBtn := ui.Button(c, "Background")
-					if bgBtn.Clicked() {
-						l.sendJobToBackground()
-					}
-				} else {
-					delBtn := ui.Button(c, "Remove")
-					if delBtn.Clicked() {
-						l.jobs.remove(snap.ID)
-						l.sendJobToBackground()
-					}
-					rerunBtn := ui.Button(c, "Rerun")
-					if rerunBtn.Clicked() {
-						newID := l.jobs.start(snap.Command)
-						if newID > 0 {
-							l.activeJobID = newID
-						}
-					}
-					backBtn := ui.Button(c, "Back")
-					if backBtn.Clicked() {
-						l.sendJobToBackground()
-					}
-				}
-			})
-		})
-}
-
-func (l *launcher) helpOverlay(c *ui.Context, t *ui.Theme) {
-	ui.Overlay(c, func() {
-		scrim := ui.RGBA(0, 0, 0, 0.55)
-		if t.Dark {
-			scrim = ui.RGBA(0, 0, 0, 0.65)
-		}
-		cardBg := t.Surface
-		borderCol := t.Border
-		if t.Dark {
-			borderCol = ui.RGBA(255, 255, 255, 0.16)
-		}
-
-		ui.Column(c).
-			Fill().
-			AlignItems(ui.Center).
-			Justify(ui.Center).
-			Background(scrim).
-			Children(func() {
-				card := ui.Column(c).
-					Modal().
-					Width(580).
-					Padding(18, 20).
-					Gap(14).
-					Radius(12).
-					Background(cardBg).
-					Border(1, borderCol).
-					Children(func() {
-						ui.Row(c).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, "Keyboard Shortcuts").FontSize(15).TextColor(t.Text)
-							ui.Spacer(c)
-							closeBtn := ui.ButtonBase(c).
-								Label("Close shortcuts").
-								Tooltip("Close (Esc / Ctrl+H)").
-								Padding(3, 8).
-								Radius(5).
-								Border(1, t.Border).
-								Background(t.Background).
-								Children(func() {
-									ui.Text(c, "Esc").FontSize(11).TextColor(t.TextMuted)
-								})
-							if closeBtn.Clicked() {
-								l.showHelp = false
-								if !l.editor.open && l.activeJobID == 0 {
-									l.input.Focus(c)
-								}
-							}
-						})
-
-						ui.Divider(c)
-
-						ui.Row(c).Gap(24).AlignItems(ui.Start).Children(func() {
-							ui.Column(c).Grow(1).MinWidth(0).Gap(10).Children(func() {
-								shortcutSection(c, t, "Navigation", [][2]string{
-									{"↑ / ↓", "Move selection"},
-									{"Ctrl+P / N", "Move selection"},
-									{"Tab / Shift+Tab", "Cycle category"},
-									{"Esc", "Clear query / close"},
-									{"Ctrl+H", "Toggle this cheat sheet"},
-								})
-								shortcutSection(c, t, "Quick Prefixes (All mode)", [][2]string{
-									{": / ; / s:", "Snippets"},
-									{"> / p:", "Prompts"},
-									{"w: / @", "Sites & search"},
-									{"a:", "Installed apps"},
-								})
-							})
-							ui.Column(c).Grow(1).MinWidth(0).Gap(10).Children(func() {
-								shortcutSection(c, t, "Actions", [][2]string{
-									{"↵", "Paste / Open / Resume job"},
-									{shortcutText("Ctrl+↵"), "Run query as shell cmd"},
-									{shortcutText("Ctrl+↵ (empty)"), "Copy selected value"},
-									{shortcutText("Ctrl+N"), "New prompt"},
-									{shortcutText("Ctrl+R"), "Reload files"},
-								})
-								shortcutSection(c, t, "Command Runner (fg)", [][2]string{
-									{"Esc", "Send to background"},
-									{"Ctrl+C", "Stop running job"},
-									{shortcutText("Ctrl+↵"), "Copy output"},
-								})
-							})
-						})
-
-						ui.Divider(c)
-						ui.Text(c, "Site search: type site name + term (e.g. github mygo) and press ↵.").
-							FontSize(11).
-							TextColor(t.TextMuted)
-					})
-				if card.PressedOutside() || card.OverlayShortcut(0, ui.KeyEscape) || card.OverlayShortcut(ui.Ctrl, ui.KeyH) {
-					l.showHelp = false
-					if !l.editor.open && l.activeJobID == 0 {
-						l.input.Focus(c)
-					}
-				}
-			})
-	})
-}
-
-func shortcutSection(c *ui.Context, t *ui.Theme, title string, rows [][2]string) {
-	ui.Column(c).Gap(6).FillWidth().Children(func() {
-		ui.Text(c, strings.ToUpper(title)).
-			FontSize(10).
-			TextColor(t.TextMuted).
-			LetterSpacing(0.6)
-		for _, row := range rows {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-				ui.Text(c, row[0]).
-					FontSize(11).
-					TextColor(t.Text).
-					Background(t.Background).
-					Border(1, t.Border).
-					Padding(2, 6).
-					Radius(4).
-					Shrink(0)
-				ui.Text(c, row[1]).
-					FontSize(11).
-					TextColor(t.TextMuted).
-					SingleLine().
-					Grow(1).
-					MinWidth(0)
-			})
-		}
-	})
-}
-
-func (l *launcher) commandEditorView(c *ui.Context, t *ui.Theme) {
-	if c.Shortcut(0, ui.KeyEscape) {
-		l.cancelCmdEditor()
-		return
-	}
-	c.OnShortcut(ui.Cmd, ui.KeyEnter, l.saveCmdEditor)
-
-	heading := "Save Command"
-	if l.cmdEditor.lineNum > 0 {
-		heading = "Edit Saved Command"
-	}
-
-	bg := t.Background
-	borderCol := t.Border
-	if !c.Preferences().ReduceTransparency && !c.Vibrancy() {
-		bg = t.Background.Alpha(0.78)
-		if t.Dark {
-			borderCol = ui.RGBA(255, 255, 255, 0.14)
-		}
-	}
-
-	ui.Column(c).
-		Fill().
-		Padding(16, 18).
-		Gap(10).
-		Background(bg).
-		Border(1, borderCol).
-		Radius(14).
-		Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, heading).FontSize(16).TextColor(t.Text)
-				ui.Spacer(c)
-				ui.Text(c, shortcutText("Esc Cancel  Ctrl+↵ Save")).FontSize(11).TextColor(t.TextMuted)
-			})
-			ui.Divider(c)
-
-			ui.Column(c).Gap(4).Children(func() {
-				ui.Text(c, "Name").FontSize(11).TextColor(t.TextMuted)
-				ui.TextInput(c, &l.cmdEditor.title).
-					Bind(&l.cmdEditorTitle).
-					FillWidth().
-					Placeholder("e.g. Tail jdi logs").
-					Label("Command name")
-			})
-
-			ui.Column(c).Gap(4).Children(func() {
-				ui.Text(c, "Command").FontSize(11).TextColor(t.TextMuted)
-				ui.TextInput(c, &l.cmdEditor.command).
-					FillWidth().
-					Placeholder("e.g. journalctl --user -u jdi.service -f").
-					Label("Shell command")
-			})
-
-			ui.Column(c).Grow(1).MinHeight(0).Gap(4).Children(func() {
-				ui.Text(c, "Description (what does this command do?)").FontSize(11).TextColor(t.TextMuted)
-				ui.TextArea(c, &l.cmdEditor.desc).
-					Grow(1).
-					MinHeight(100).
-					FillWidth().
-					Placeholder("Describe when to use this command, flags, side effects…").
-					Label("Command description")
-			})
-
-			if l.cmdEditor.errMsg != "" {
-				ui.Text(c, l.cmdEditor.errMsg).FontSize(12).TextColor(t.Danger)
-			}
-
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "Saved to: "+l.cfg.commandsPath).FontSize(11).TextColor(t.TextMuted).SingleLine().Grow(1).MinWidth(0)
-				cancelBtn := ui.Button(c, "Cancel")
-				if cancelBtn.Clicked() {
-					l.cancelCmdEditor()
-				}
-				saveBtn := ui.Button(c, "Save Command")
-				if saveBtn.Clicked() {
-					l.saveCmdEditor()
-				}
-			})
-		})
 }
 
 func main() {

@@ -2,16 +2,20 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode"
+	"uuid"
 
 	"github.com/egoist/mygo"
 )
@@ -76,7 +80,8 @@ type entry struct {
 	SearchQuery string // dynamic term extracted from the launcher input
 	JobID       int    // backing job ID for kindJob entries
 	JobStatus   jobStatus
-	LineNum     int // 1-based line number in commands.txt for editing/deleting
+	CommandID   string // stable ID in commands.json for kindCommand entries
+	LineNum     int    // 1-based index in commands.json for editing/deleting
 	App         *mygo.InstalledApp
 	searchTitle string
 	searchMeta  string
@@ -95,7 +100,7 @@ func (e *entry) index() {
 
 var sampleSnippets = []entry{
 	{Kind: kindSnippet, ID: "sample:snip:1", Title: "Email (example)", Detail: "you@example.com", Value: "you@example.com", Source: "sample", ReadOnly: true},
-	{Kind: kindSnippet, ID: "sample:snip:2", Title: "Telefone (example)", Detail: "41 99999-0000", Value: "41 99999-0000", Source: "sample", ReadOnly: true},
+	{Kind: kindSnippet, ID: "sample:snip:2", Title: "Phone (example)", Detail: "+1 555-0199", Value: "+1 555-0199", Source: "sample", ReadOnly: true},
 }
 
 var samplePrompts = []entry{
@@ -130,13 +135,13 @@ Be direct and avoid filler.`),
 		ReadOnly: true,
 	},
 	{
-		Kind:   kindPrompt,
-		ID:     "sample:prompt:3",
-		Title:  "Rewrite in Direct PT-BR",
-		Detail: "Clear, objective Brazilian Portuguese without fluff",
-		Tags:   []string{"pt-br", "writing"},
-		Source: "sample",
-		Value:  "Reescreva o texto abaixo em português do Brasil claro, direto e objetivo, mantendo todos os fatos técnicos e removendo preenchimento ou tom promocional.",
+		Kind:     kindPrompt,
+		ID:       "sample:prompt:3",
+		Title:    "Rewrite in Direct PT-BR",
+		Detail:   "Clear, objective Brazilian Portuguese without fluff",
+		Tags:     []string{"pt-br", "writing"},
+		Source:   "sample",
+		Value:    "Reescreva o texto abaixo em português do Brasil claro, direto e objetivo, mantendo todos os fatos técnicos e removendo preenchimento ou tom promocional.",
 		ReadOnly: true,
 	},
 }
@@ -199,97 +204,101 @@ func defaultSitesPath() string {
 }
 
 func defaultCommandsPath() string {
-	return filepath.Join(defaultConfigDir(), "commands.txt")
+	return filepath.Join(defaultConfigDir(), "commands.json")
 }
 
-// loadCommands parses a newline-delimited saved-commands file.
-// Supported formats per line:
-//   - Label|Command|Description
-//   - Label|Command
-//   - Command
+type savedCommand struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Command     string `json:"command"`
+	Description string `json:"description,omitempty"`
+}
+
+func readSavedCommands(path string) ([]savedCommand, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	var cmds []savedCommand
+	if err := json.Unmarshal(raw, &cmds); err != nil {
+		return nil, err
+	}
+	return cmds, nil
+}
+
+func writeSavedCommands(path string, cmds []savedCommand) error {
+	if cmds == nil {
+		cmds = []savedCommand{}
+	}
+	data, err := json.Marshal(&cmds, jsontext.WithIndent("  "))
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// loadCommands parses a JSON array saved-commands file (commands.json).
 func loadCommands(path string) ([]entry, string) {
 	if path == "" {
 		return nil, "no commands file"
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, filepath.Base(path) + " (none yet)"
-	}
-	defer f.Close()
-
 	base := filepath.Base(path)
+	cmds, err := readSavedCommands(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, base + " (none yet)"
+		}
+		if strings.EqualFold(filepath.Ext(path), ".txt") {
+			return nil, base + " (expected JSON)"
+		}
+		return nil, base + " (error)"
+	}
+
 	var out []entry
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	lineNum := 0
-	for scanner.Scan() {
-		lineNum++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		var title, cmd, desc string
-		if strings.Contains(line, "|") {
-			parts := strings.SplitN(line, "|", 3)
-			title = strings.TrimSpace(parts[0])
-			cmd = strings.TrimSpace(parts[1])
-			if len(parts) == 3 {
-				desc = strings.TrimSpace(parts[2])
-			}
-		} else {
-			cmd = line
-			title = line
-		}
+	for i, sc := range cmds {
+		cmd := strings.TrimSpace(sc.Command)
 		if cmd == "" {
 			continue
 		}
-		if title == "" {
-			title = cmd
-		}
-		detail := desc
-		if detail == "" {
-			detail = cmd
-		}
+		title := cmp.Or(strings.TrimSpace(sc.Title), cmd)
+		detail := cmp.Or(strings.TrimSpace(sc.Description), cmd)
+		id := cmp.Or(sc.ID, fmt.Sprintf("%d", i+1))
 		e := entry{
-			Kind:    kindCommand,
-			ID:      fmt.Sprintf("cmd:%d:%s", lineNum, title),
-			Title:   title,
-			Detail:  detail,
-			Value:   cmd,
-			Source:  base,
-			Path:    path,
-			LineNum: lineNum,
+			Kind:      kindCommand,
+			ID:        "cmd:" + id,
+			Title:     title,
+			Detail:    detail,
+			Value:     cmd,
+			Source:    base,
+			Path:      path,
+			CommandID: sc.ID,
+			LineNum:   i + 1,
 		}
 		e.index()
 		// Keep both command text and description searchable.
 		e.searchMeta = strings.ToLower(strings.Join([]string{e.Detail, e.Value, e.Source, e.Kind.label()}, " "))
 		out = append(out, e)
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, base + " (error)"
-	}
 	return out, base
 }
 
-func formatCommandLine(title, cmd, desc string) string {
-	sanitize := func(s string) string {
-		s = strings.ReplaceAll(s, "\r", " ")
-		s = strings.ReplaceAll(s, "\n", " ")
-		return strings.TrimSpace(s)
-	}
-	title = sanitize(title)
-	cmd = sanitize(cmd)
-	desc = sanitize(desc)
-	if desc != "" {
-		return title + "|" + cmd + "|" + desc
-	}
-	return title + "|" + cmd
-}
-
-// saveCommand appends a new command bookmark or replaces lineNum (1-based) atomically.
+// saveCommand appends a new command bookmark or replaces lineNum (1-based index into commands.json) atomically.
 func saveCommand(path string, lineNum int, title, cmd, desc string) error {
 	title = strings.TrimSpace(title)
 	cmd = strings.TrimSpace(cmd)
+	desc = strings.TrimSpace(desc)
 	if title == "" {
 		return errors.New("title is required")
 	}
@@ -303,60 +312,43 @@ func saveCommand(path string, lineNum int, title, cmd, desc string) error {
 		return err
 	}
 
-	var lines []string
-	if raw, err := os.ReadFile(path); err == nil {
-		lines = strings.Split(strings.TrimRight(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n"), "\n")
-		if len(lines) == 1 && lines[0] == "" {
-			lines = nil
+	cmds, err := readSavedCommands(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	if lineNum >= 1 && lineNum <= len(cmds) {
+		cmds[lineNum-1] = savedCommand{
+			ID:          cmp.Or(cmds[lineNum-1].ID, uuid.New().String()),
+			Title:       title,
+			Command:     cmd,
+			Description: desc,
 		}
-	}
-
-	newLine := formatCommandLine(title, cmd, desc)
-	if lineNum >= 1 && lineNum <= len(lines) {
-		lines[lineNum-1] = newLine
 	} else {
-		lines = append(lines, newLine)
+		cmds = append(cmds, savedCommand{
+			ID:          uuid.New().String(),
+			Title:       title,
+			Command:     cmd,
+			Description: desc,
+		})
 	}
-
-	content := strings.Join(lines, "\n") + "\n"
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return writeSavedCommands(path, cmds)
 }
 
-// deleteCommand removes the 1-based lineNum from commands.txt atomically.
+// deleteCommand removes the 1-based entry index from commands.json atomically.
 func deleteCommand(path string, lineNum int) error {
 	if path == "" || lineNum < 1 {
 		return errors.New("invalid command reference")
 	}
-	raw, err := os.ReadFile(path)
+	cmds, err := readSavedCommands(path)
 	if err != nil {
 		return err
 	}
-	lines := strings.Split(strings.TrimRight(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n"), "\n")
-	if lineNum > len(lines) {
-		return errors.New("command line not found")
+	if lineNum > len(cmds) {
+		return errors.New("command not found")
 	}
-	lines = append(lines[:lineNum-1], lines[lineNum:]...)
-	content := ""
-	if len(lines) > 0 {
-		content = strings.Join(lines, "\n") + "\n"
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	cmds = slices.Delete(cmds, lineNum-1, lineNum)
+	return writeSavedCommands(path, cmds)
 }
 
 func normalizeURL(raw string) string {
@@ -550,12 +542,13 @@ func parsePromptFile(fullPath, fileName, raw string) entry {
 	desc := ""
 	var tags []string
 	body := raw
+	hasFrontmatterTitle := false
 
 	if strings.HasPrefix(raw, "---\n") {
 		if end := strings.Index(raw[4:], "\n---\n"); end >= 0 {
 			meta := raw[4 : 4+end]
 			body = strings.TrimLeft(raw[4+end+5:], "\n")
-			for _, line := range strings.Split(meta, "\n") {
+			for line := range strings.SplitSeq(meta, "\n") {
 				k, v, ok := strings.Cut(line, ":")
 				if !ok {
 					continue
@@ -566,6 +559,7 @@ func parsePromptFile(fullPath, fileName, raw string) entry {
 				case "title":
 					if v != "" {
 						title = v
+						hasFrontmatterTitle = true
 					}
 				case "desc", "description":
 					desc = v
@@ -577,7 +571,6 @@ func parsePromptFile(fullPath, fileName, raw string) entry {
 	}
 
 	body = strings.TrimSpace(body)
-	hasFrontmatterTitle := strings.HasPrefix(raw, "---\n") && title != strings.ReplaceAll(strings.ReplaceAll(strings.TrimSuffix(fileName, filepath.Ext(fileName)), "-", " "), "_", " ")
 	if !hasFrontmatterTitle {
 		if lines := strings.Split(body, "\n"); len(lines) > 0 && strings.HasPrefix(lines[0], "# ") {
 			if heading := strings.TrimSpace(strings.TrimPrefix(lines[0], "# ")); heading != "" {

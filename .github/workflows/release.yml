@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: |
+          go vet ./...
+          go tool mygo vet .
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Build release binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/jdi-linux-amd64 .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/jdi-darwin-arm64 .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/jdi-darwin-amd64 .
+
+      - name: Generate checksums
+        run: cd dist && sha256sum jdi-* > checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/jdi-*
+            dist/checksums.txt
+
+      - name: Update Homebrew tap (optional)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'alexrios/homebrew-tap' }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${VERSION#v}"
+          SUM_LINUX="$(awk '$2 == "jdi-linux-amd64" { print $1 }' dist/checksums.txt)"
+          SUM_DARWIN_ARM64="$(awk '$2 == "jdi-darwin-arm64" { print $1 }' dist/checksums.txt)"
+          SUM_DARWIN_AMD64="$(awk '$2 == "jdi-darwin-amd64" { print $1 }' dist/checksums.txt)"
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          sed -e "s|version \"[^\"]*\"|version \"${VER}\"|" \
+              -e "s|REPLACE_WITH_LINUX_AMD64_SHA256|${SUM_LINUX}|" \
+              -e "s|REPLACE_WITH_DARWIN_ARM64_SHA256|${SUM_DARWIN_ARM64}|" \
+              -e "s|REPLACE_WITH_DARWIN_AMD64_SHA256|${SUM_DARWIN_AMD64}|" \
+              packaging/homebrew/jdi.rb > tap/Formula/jdi.rb
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/jdi.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date"
+            exit 0
+          fi
+          git commit -m "jdi ${VERSION}"
+          git push

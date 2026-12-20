@@ -37,9 +37,10 @@ func uinputWritable() bool {
 }
 
 type uinputDevice struct {
-	mu      sync.Mutex
-	f       *os.File
-	created bool
+	mu       sync.Mutex
+	f        *os.File
+	created  bool
+	warmOnce sync.Once
 }
 
 var embeddedUinput uinputDevice
@@ -151,6 +152,19 @@ func (d *uinputDevice) close() {
 	}
 	_ = d.f.Close()
 	d.f = nil
+}
+
+func warmUinput() {
+	if !uinputWritable() {
+		return
+	}
+	embeddedUinput.warmOnce.Do(func() {
+		go func() {
+			embeddedUinput.mu.Lock()
+			defer embeddedUinput.mu.Unlock()
+			_ = embeddedUinput.ensureOpen()
+		}()
+	})
 }
 
 func sendUinputCtrlV() error {

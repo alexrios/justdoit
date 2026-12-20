@@ -167,11 +167,11 @@ func resolveConfig(args []string, getenv func(string) string) (config, bool, err
 	var settingsPath string
 
 	fs.StringVar(&settingsPath, "config", defaultSettingsPath(), "Path to settings.toml configuration file")
-	fs.StringVar(&cfg.dataDir, "data-dir", cfg.dataDir, "Base directory for notes.txt, prompts/, sites.txt, and commands.txt")
+	fs.StringVar(&cfg.dataDir, "data-dir", cfg.dataDir, "Base directory for notes.txt, prompts/, sites.txt, and commands.json")
 	fs.StringVar(&cfg.notesPath, "file", "", "Path to zmenu-compatible snippets file (Label|Value per line)")
 	fs.StringVar(&cfg.promptsDir, "prompts", "", "Directory of reusable prompt .md/.txt files")
 	fs.StringVar(&cfg.sitesPath, "sites", "", "Path to bookmarks file (Label|URL|Description per line)")
-	fs.StringVar(&cfg.commandsPath, "commands", "", "Path to saved commands file (Label|Command|Description per line)")
+	fs.StringVar(&cfg.commandsPath, "commands", "", "Path to saved commands JSON file")
 	fs.StringVar(&cfg.shortcut, "shortcut", cfg.shortcut, "Global shortcut to register (empty to disable)")
 	fs.BoolVar(&cfg.showOnBoot, "show", false, "Show window immediately on startup")
 	fs.BoolVar(&cfg.hideOnBlur, "hide-on-blur", cfg.hideOnBlur, "Hide window when it loses focus")
@@ -229,7 +229,7 @@ func resolveConfig(args []string, getenv func(string) string) (config, bool, err
 		cfg.sitesPath = filepath.Join(base, "sites.txt")
 	}
 	if !explicit["commands"] && !explicit["settings-commands"] {
-		cfg.commandsPath = filepath.Join(base, "commands.txt")
+		cfg.commandsPath = filepath.Join(base, "commands.json")
 	}
 
 	// Individual env vars always override settings.toml / dataDir, yield to explicit flags.

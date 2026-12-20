@@ -221,18 +221,34 @@ func TestCommandJobsPersistentLogsAndJournalTee(t *testing.T) {
 
 func TestSavedCommandsRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "commands.txt")
+	path := filepath.Join(dir, "commands.json")
 
 	// Save a new command bookmark with description.
 	if err := saveCommand(path, 0, "Tail jdi logs", "journalctl --user -u jdi.service -f", "Follow live daemon logs"); err != nil {
 		t.Fatalf("saveCommand create: %v", err)
 	}
 	got, src := loadCommands(path)
-	if src != "commands.txt" || len(got) != 1 {
+	if src != "commands.json" || len(got) != 1 {
 		t.Fatalf("loadCommands = %d (%s)", len(got), src)
 	}
 	if got[0].Title != "Tail jdi logs" || got[0].Value != "journalctl --user -u jdi.service -f" || got[0].Detail != "Follow live daemon logs" {
 		t.Fatalf("unexpected saved command: %+v", got[0])
+	}
+
+	// Verify a command containing a pipe round-trips cleanly.
+	if err := saveCommand(path, 0, "Top procs", "ps aux | head -n 5", "Show first five processes"); err != nil {
+		t.Fatalf("saveCommand pipe: %v", err)
+	}
+	got, _ = loadCommands(path)
+	if len(got) != 2 || got[1].Value != "ps aux | head -n 5" {
+		t.Fatalf("expected pipe command intact, got %+v", got)
+	}
+	if err := deleteCommand(path, got[1].LineNum); err != nil {
+		t.Fatalf("deleteCommand pipe: %v", err)
+	}
+	got, _ = loadCommands(path)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 command after deleting pipe command, got %+v", got)
 	}
 
 	// Edit its description in place.
@@ -408,6 +424,16 @@ func TestLauncherUIAndInteractions(t *testing.T) {
 	if before.X != after.X || before.Y != after.Y {
 		t.Errorf("Search input shifted from (%.1f, %.1f) to (%.1f, %.1f)", before.X, before.Y, after.X, after.Y)
 	}
+
+	// Verify jobView renders a running job cleanly (live timer branch).
+	l.activeJobID = l.jobs.start("sleep 5")
+	defer l.jobs.cancelAll()
+	tt.Frame()
+	if _, ok := tt.Find("Stop"); !ok {
+		t.Error("expected Stop button in running jobView")
+	}
+	l.sendJobToBackground()
+	tt.Frame()
 }
 
 func savePNG(t *testing.T, img *image.RGBA, path string) {

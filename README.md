@@ -9,7 +9,7 @@ A fast desktop launcher for Linux and macOS (experimental).
 - **Snippets:** keep recurring text items in `notes.txt` (`Label|Value`) and paste them into the active text box.
 - **Prompts:** maintain a searchable library of reusable prompts in `prompts/` with live preview and a built-in editor.
 - **Sites & instant search:** open bookmarks from `sites.txt` (`Label|URL|Description`), including search templates (`%s` or `{query}`).
-- **Commands:** run shell commands, send long-running ones to the background, resume them anytime, and bookmark useful commands with descriptions in `commands.txt`.
+- **Commands:** run shell commands, send long-running ones to the background, resume them anytime, and bookmark useful commands with descriptions in `commands.json`.
 - **Apps:** launch installed desktop applications.
 
 | Prompts Library | Shortcut Cheat Sheet (`Ctrl+H`) |
@@ -61,7 +61,7 @@ Data and settings live in `~/.config/jdi/` by default:
 ├── notes.txt
 ├── prompts/
 ├── sites.txt
-└── commands.txt
+└── commands.json
 ```
 
 See [examples/](examples/) for sample files.
@@ -78,7 +78,7 @@ data_dir = "~/.config/jdi"
 # notes_file = "~/notes/snippets.txt"
 # prompts_dir = "~/notes/prompts"
 # sites_file = "~/notes/sites.txt"
-# commands_file = "~/notes/commands.txt"
+# commands_file = "~/notes/commands.json"
 ```
 
 Environment variables: `JDI_CONFIG`, `JDI_DATA_DIR`, `JDI_FILE`, `JDI_PROMPTS_DIR`, `JDI_SITES_FILE`, `JDI_COMMANDS_FILE`, `JDI_SHORTCUT`, `JDI_HIDE_ON_BLUR`.

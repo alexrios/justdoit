@@ -1,0 +1,20 @@
+[
+  {
+    "id": "git-status",
+    "title": "Git Status",
+    "command": "git status -sb",
+    "description": "Quick compact repository status"
+  },
+  {
+    "id": "top-memory",
+    "title": "Top Memory",
+    "command": "ps aux --sort=-%mem | head -n 10",
+    "description": "Show top 10 memory-consuming processes"
+  },
+  {
+    "id": "disk-usage",
+    "title": "Disk Usage",
+    "command": "df -h",
+    "description": "Human-readable filesystem free space"
+  }
+]

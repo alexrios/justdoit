@@ -12,4 +12,6 @@ func sendUinputCtrlV() error {
 	return fmt.Errorf("embedded uinput is only supported on linux")
 }
 
+func warmUinput() {}
+
 func closeUinput() {}
