@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"flag"
 	"fmt"
 	"image"
 	"image/color"
@@ -756,13 +758,18 @@ func (l *launcher) setUpTray() {
 }
 
 func shortcutText(s string) string {
-	if runtime.GOOS != "darwin" {
+	return shortcutTextForOS(s, runtime.GOOS)
+}
+
+func shortcutTextForOS(s, goos string) string {
+	if goos != "darwin" {
 		return s
 	}
 	r := strings.NewReplacer(
 		"Ctrl+Enter", "⌘↵",
 		"Ctrl+↵", "⌘↵",
 		"Ctrl+N", "⌘N",
+		"Ctrl+R", "⌘R",
 		"Ctrl+V", "⌘V",
 	)
 	return r.Replace(s)
@@ -1566,6 +1573,9 @@ func (l *launcher) footerBar(c *ui.Context, t *ui.Theme, surface ui.Color) {
 func main() {
 	cfg, cmd, showVersion, err := resolveConfig(os.Args[1:], os.LookupEnv)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		log.Fatal(err)
 	}
 	if showVersion || cmd == "version" {

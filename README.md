@@ -33,11 +33,13 @@ curl -fsSL https://raw.githubusercontent.com/alexrios/justdoit/main/scripts/inst
 
 Installs to `~/.local/bin/jdi` (override with `JDI_INSTALL_DIR`) and verifies SHA-256 against the release's `checksums.txt`. Prebuilt binaries cover Linux `amd64`/`arm64` and macOS `arm64`/`amd64`. Releases are not cryptographically signed; download and inspect the script first if preferred.
 
-On macOS (experimental), auto-paste requires Accessibility permission in System Settings; without it, text is still copied to the clipboard, and failed paste attempts show a notification to paste manually.
+On macOS (experimental), `jdi` ships as a standalone Go binary rather than a `.app` bundle:
+- Auto-paste requires Accessibility permission in System Settings; without it, text is still copied to the clipboard.
+- **Open at Login** and native notifications require a `.app` bundle with a bundle identifier and are unavailable in the standalone binary (use a LaunchAgent if you want autostart).
 
 ## Usage
 
-Run `jdi` to start it in the background (or `jdi --show` to open the window immediately). Toggle the launcher with the default global shortcut `Ctrl+Alt+Space`.
+Run `jdi` to start it in the background (or `jdi --show` to open the window immediately). Toggle the launcher with the default global shortcut `Ctrl+Alt+Space` (on macOS, `Alt` maps to `Option` — i.e. `⌃⌥Space`, and `Control+Option+Space` is also accepted).
 
 Press `Ctrl+H` inside **Just Do it!** to open the keyboard shortcuts cheat sheet.
 

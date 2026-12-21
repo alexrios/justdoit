@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -238,5 +241,32 @@ func TestResolveConfigLogJobsToStderr(t *testing.T) {
 	}
 	if !cfg.logJobsToStderr {
 		t.Fatal("expected logJobsToStderr=true from flag override")
+	}
+}
+
+func TestResolveConfigHelp(t *testing.T) {
+	noEnv := func(string) (string, bool) { return "", false }
+	_, _, _, err := resolveConfig([]string{"--help"}, noEnv)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("resolveConfig(--help) err = %v, want flag.ErrHelp", err)
+	}
+}
+
+func TestShortcutTextForOS(t *testing.T) {
+	in := "Ctrl+Enter Ctrl+↵ Ctrl+N Ctrl+R Ctrl+V Ctrl+H"
+	if got := shortcutTextForOS(in, "darwin"); got != "⌘↵ ⌘↵ ⌘N ⌘R ⌘V Ctrl+H" {
+		t.Fatalf("darwin shortcutText = %q", got)
+	}
+	if got := shortcutTextForOS(in, "linux"); got != in {
+		t.Fatalf("linux shortcutText = %q, want %q", got, in)
+	}
+}
+
+func TestCommandPlaceholderForOS(t *testing.T) {
+	if got := commandPlaceholderForOS("darwin"); strings.Contains(got, "journalctl") {
+		t.Fatalf("darwin placeholder should not mention journalctl: %q", got)
+	}
+	if got := commandPlaceholderForOS("linux"); !strings.Contains(got, "journalctl") {
+		t.Fatalf("linux placeholder should mention journalctl: %q", got)
 	}
 }
