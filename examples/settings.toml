@@ -5,6 +5,7 @@
 # Boolean values accept true, false, 1, or 0.
 
 [general]
+# On macOS, Alt maps to Option (e.g. "Control+Option+Space" or "Cmd+Shift+Space").
 shortcut = "Ctrl+Alt+Space"
 hide_on_blur = true
 # Mirror Run command output to stderr (off by default to keep logs local).

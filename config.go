@@ -177,7 +177,7 @@ func newConfigFlagSet(cfg *config, settingsPath *string, showVersion *bool) *fla
 	fs.StringVar(&cfg.promptsDir, "prompts", "", "Directory of reusable prompt .md/.txt files")
 	fs.StringVar(&cfg.sitesPath, "sites", "", "Path to bookmarks file (Label|URL|Description per line)")
 	fs.StringVar(&cfg.commandsPath, "commands", "", "Path to saved commands JSON file")
-	fs.StringVar(&cfg.shortcut, "shortcut", cfg.shortcut, "Global shortcut to register (empty to disable)")
+	fs.StringVar(&cfg.shortcut, "shortcut", cfg.shortcut, "Global shortcut to register (on macOS Alt = Option; empty to disable)")
 	fs.BoolVar(&cfg.showOnBoot, "show", false, "Show window immediately on startup")
 	fs.BoolVar(&cfg.hideOnBlur, "hide-on-blur", cfg.hideOnBlur, "Hide window when it loses focus")
 	fs.BoolVar(&cfg.logJobsToStderr, "log-jobs-to-stderr", cfg.logJobsToStderr, "Tee command job output lines to stderr")

@@ -1,8 +1,17 @@
 package main
 
 import (
+	"runtime"
+
 	"github.com/egoist/mygo/ui"
 )
+
+func commandPlaceholderForOS(goos string) string {
+	if goos == "darwin" {
+		return `e.g. log stream --predicate 'process == "jdi"'`
+	}
+	return "e.g. journalctl --user -u jdi.service -f"
+}
 
 func (l *launcher) editorView(c *ui.Context, t *ui.Theme) {
 	if c.Shortcut(0, ui.KeyEscape) {
@@ -127,7 +136,7 @@ func (l *launcher) commandEditorView(c *ui.Context, t *ui.Theme) {
 				ui.Text(c, "Command").FontSize(11).TextColor(t.TextMuted)
 				ui.TextInput(c, &l.cmdEditor.command).
 					FillWidth().
-					Placeholder("e.g. journalctl --user -u jdi.service -f").
+					Placeholder(commandPlaceholderForOS(runtime.GOOS)).
 					Label("Shell command")
 			})
 

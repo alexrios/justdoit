@@ -8,6 +8,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -295,6 +296,7 @@ func loadCommands(path string) ([]entry, string) {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, base + " (none yet)"
 		}
+		log.Printf("loading commands %s: %v", path, err)
 		if strings.EqualFold(filepath.Ext(path), ".txt") {
 			return nil, base + " (expected JSON)"
 		}
