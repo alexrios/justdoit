@@ -15,19 +15,8 @@ type scoredEntry struct {
 
 // hasModePrefix reports whether query begins with a valid jdi mode prefix.
 func hasModePrefix(query string) bool {
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return false
-	}
-	lower := strings.ToLower(q)
-	return strings.HasPrefix(q, ">") ||
-		strings.HasPrefix(lower, "p:") ||
-		strings.HasPrefix(q, ":") ||
-		strings.HasPrefix(q, ";") ||
-		strings.HasPrefix(lower, "s:") ||
-		strings.HasPrefix(lower, "w:") ||
-		strings.HasPrefix(q, "@") ||
-		strings.HasPrefix(lower, "a:")
+	eff, _ := resolveModePrefix(modeAll, query)
+	return eff != modeAll
 }
 
 // resolveModePrefix checks if a query starts with a quick mode prefix when in modeAll.
@@ -100,17 +89,21 @@ func filterEntries(entries []entry, mode viewMode, query string) ([]entry, viewM
 		}
 
 		// For search-template sites, "<site> <term...>" extracts the trailing words
-		// as the query parameter (e.g. "github mygo launcher").
+		// as the query parameter (e.g. "github mygo launcher"), unless the full query
+		// directly matches the site's title (e.g. "github search").
 		if e.Kind == kindSite && e.IsSearch && len(origTokens) >= 2 {
-			if s, ok := siteTriggerScore(e.searchTitle, tokens[0]); ok {
-				matched := e
-				matched.SearchQuery = strings.Join(origTokens[1:], " ")
-				matches = append(matches, scoredEntry{
-					entry: matched,
-					score: s + 1500,
-					index: i,
-				})
-				continue
+			fullLower := strings.Join(tokens, " ")
+			if !strings.HasPrefix(e.searchTitle, fullLower) && !strings.Contains(e.searchTitle, " "+fullLower) {
+				if s, ok := siteTriggerScore(e.searchTitle, tokens[0]); ok {
+					matched := e
+					matched.SearchQuery = strings.Join(origTokens[1:], " ")
+					matches = append(matches, scoredEntry{
+						entry: matched,
+						score: s + 1500,
+						index: i,
+					})
+					continue
+				}
 			}
 		}
 
@@ -177,10 +170,10 @@ func siteTriggerScore(titleLower, trigger string) (int, bool) {
 
 func entryTokenScore(e entry, tok string) (int, bool) {
 	if s, ok := matchScore(e.searchTitle, tok); ok {
-		return s + 2000, true
+		return max(s, 0) + 2000, true
 	}
 	if s, ok := matchScore(e.searchMeta, tok); ok {
-		return s + 800, true
+		return max(s, 0) + 800, true
 	}
 	if e.searchBody != "" {
 		if s, ok := bodyMatchScore(e.searchBody, tok); ok {
@@ -225,12 +218,13 @@ func matchScore(lower, qLower string) (int, bool) {
 	qi := 0
 	score := 1000
 	prevMatched := false
+	var prevRune rune
 	for i, r := range lower {
 		if r == qRunes[qi] {
 			if prevMatched {
 				score += 15
 			}
-			if i == 0 || !unicode.IsLetter(r) {
+			if i == 0 || !unicode.IsLetter(prevRune) {
 				score += 5
 			}
 			prevMatched = true
@@ -241,6 +235,7 @@ func matchScore(lower, qLower string) (int, bool) {
 		} else {
 			prevMatched = false
 		}
+		prevRune = r
 	}
 	return 0, false
 }

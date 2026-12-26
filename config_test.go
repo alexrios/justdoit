@@ -195,7 +195,10 @@ func TestResolveConfigPositionalCommandsAndParseCommand(t *testing.T) {
 	if got := parseCommand([]string{"jdi", "--config", "/tmp/settings.toml", "hide"}); got != "hide" {
 		t.Fatalf("parseCommand = %q, want hide", got)
 	}
-	if got := parseCommand([]string{"jdi", "--show"}); got != "toggle" {
+	if got := parseCommand([]string{"jdi", "--show"}); got != "show" {
+		t.Fatalf("parseCommand = %q, want show", got)
+	}
+	if got := parseCommand([]string{"jdi"}); got != "toggle" {
 		t.Fatalf("parseCommand = %q, want toggle", got)
 	}
 }
@@ -238,5 +241,52 @@ func TestResolveConfigLogJobsToStderr(t *testing.T) {
 	}
 	if !cfg.logJobsToStderr {
 		t.Fatal("expected logJobsToStderr=true from flag override")
+	}
+}
+
+func TestSaveShortcutSetting(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "nested", "settings.toml")
+
+	// Create new file when missing.
+	if err := saveShortcutSetting(cfgFile, "Alt+Space"); err != nil {
+		t.Fatalf("saveShortcutSetting(new) error: %v", err)
+	}
+	noEnv := func(string) (string, bool) { return "", false }
+	cfg, _, _, err := resolveConfig([]string{"--config", cfgFile}, noEnv)
+	if err != nil {
+		t.Fatalf("resolveConfig error: %v", err)
+	}
+	if cfg.shortcut != "Alt+Space" {
+		t.Fatalf("shortcut = %q, want Alt+Space", cfg.shortcut)
+	}
+
+	// Update existing file preserving comments and unrelated keys.
+	initial := "# my config\nhide_on_blur = false\nshortcut = \"Ctrl+Alt+Space\"\n"
+	if err := os.WriteFile(cfgFile, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveShortcutSetting(cfgFile, "Cmd+Shift+Space"); err != nil {
+		t.Fatalf("saveShortcutSetting(update) error: %v", err)
+	}
+	data, err := os.ReadFile(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if got != "# my config\nhide_on_blur = false\nshortcut = \"Cmd+Shift+Space\"\n" {
+		t.Fatalf("unexpected settings.toml contents:\n%s", got)
+	}
+
+	// Disable shortcut with empty string.
+	if err := saveShortcutSetting(cfgFile, ""); err != nil {
+		t.Fatalf("saveShortcutSetting(disable) error: %v", err)
+	}
+	cfg, _, _, err = resolveConfig([]string{"--config", cfgFile}, noEnv)
+	if err != nil {
+		t.Fatalf("resolveConfig(disable) error: %v", err)
+	}
+	if cfg.shortcut != "" {
+		t.Fatalf("shortcut = %q, want empty", cfg.shortcut)
 	}
 }

@@ -2,11 +2,24 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
+
+const defaultPasteFocusDelay = 120 * time.Millisecond
+
+func pasteFocusDelay(lookupEnv func(string) (string, bool)) time.Duration {
+	if raw, ok := lookupEnv("JDI_PASTE_DELAY_MS"); ok && raw != "" {
+		if ms, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && ms >= 0 && ms <= 5000 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return defaultPasteFocusDelay
+}
 
 type pasteBackend struct {
 	name     string
@@ -52,8 +65,10 @@ func (b pasteBackend) sendPaste() error {
 	if !b.available() {
 		return fmt.Errorf("no paste backend available")
 	}
-	// Small pause lets the Wayland/X11 compositor restore focus to the target text box.
-	time.Sleep(120 * time.Millisecond)
+	// Pause lets the Wayland/X11 compositor restore focus to the target text box.
+	if delay := pasteFocusDelay(os.LookupEnv); delay > 0 {
+		time.Sleep(delay)
+	}
 
 	if b.embedded {
 		return sendUinputCtrlV()
@@ -62,7 +77,7 @@ func (b pasteBackend) sendPaste() error {
 	var cmd *exec.Cmd
 	switch b.name {
 	case "osascript":
-		return sendUinputCtrlV()
+		return sendOsascriptPastePath(b.path)
 	case "wtype":
 		cmd = exec.Command(b.path, "-M", "ctrl", "-k", "v", "-m", "ctrl")
 	case "dotool":

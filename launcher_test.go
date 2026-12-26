@@ -54,7 +54,7 @@ func TestPromptSaveLoadDeleteRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected tags: %+v", got[0].Tags)
 	}
 
-	if err := deletePrompt(savedPath); err != nil {
+	if err := deletePrompt(dir, savedPath); err != nil {
 		t.Fatalf("deletePrompt() error: %v", err)
 	}
 	got, _ = loadPrompts(dir)
@@ -426,7 +426,7 @@ func TestLauncherUIAndInteractions(t *testing.T) {
 	}
 
 	// Verify jobView renders a running job cleanly (live timer branch).
-	l.activeJobID = l.jobs.start("sleep 5")
+	l.setActiveJobID(l.jobs.start("sleep 5"))
 	defer l.jobs.cancelAll()
 	tt.Frame()
 	if _, ok := tt.Find("Stop"); !ok {

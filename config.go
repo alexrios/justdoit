@@ -156,7 +156,13 @@ func stripTOMLComment(s string) string {
 func unquoteTOML(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+		if s[0] == '"' && s[len(s)-1] == '"' {
+			if u, err := strconv.Unquote(s); err == nil {
+				return u
+			}
+			return s[1 : len(s)-1]
+		}
+		if s[0] == '\'' && s[len(s)-1] == '\'' {
 			return s[1 : len(s)-1]
 		}
 	}
@@ -213,6 +219,7 @@ func resolveConfig(args []string, lookupEnv func(string) (string, bool)) (config
 	})
 
 	// 1. Load settings.toml (ignore missing file only for default path).
+	settingsPath = expandPath(settingsPath)
 	configExplicit := explicit["config"]
 	if envCfg, ok := lookupEnv("JDI_CONFIG"); ok && envCfg != "" && !explicit["config"] {
 		settingsPath = expandPath(envCfg)
@@ -285,5 +292,63 @@ func resolveConfig(args []string, lookupEnv func(string) (string, bool)) (config
 	cfg.promptsDir = expandPath(cfg.promptsDir)
 	cfg.sitesPath = expandPath(cfg.sitesPath)
 	cfg.commandsPath = expandPath(cfg.commandsPath)
+	cfg.settingsPath = settingsPath
 	return cfg, cmd, false, nil
+}
+
+// saveShortcutSetting persists shortcut into settings.toml while preserving
+// existing comments and unrelated settings.
+func saveShortcutSetting(path, shortcut string) error {
+	if path == "" {
+		path = defaultSettingsPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create settings dir: %w", err)
+	}
+	newLine := fmt.Sprintf("shortcut = %q", shortcut)
+
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read settings: %w", err)
+	}
+
+	if err != nil || len(data) == 0 {
+		return writeFileAtomic(path, []byte(newLine+"\n"), 0o600)
+	}
+
+	lines := strings.Split(string(data), "\n")
+	section := ""
+	lastMatch := -1
+	hasOtherSection := false
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(stripTOMLComment(raw))
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			section = strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			if section != "" && section != "general" && section != "paths" {
+				hasOtherSection = true
+			}
+			continue
+		}
+		if section != "" && section != "general" && section != "paths" {
+			continue
+		}
+		key, _, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(key)) == "shortcut" {
+			lastMatch = i
+		}
+	}
+	if lastMatch >= 0 {
+		lines[lastMatch] = newLine
+	} else if hasOtherSection {
+		// Prepend at root scope so the key is not captured by an unrelated trailing section.
+		lines = append([]string{newLine}, lines...)
+	} else if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = append(lines[:len(lines)-1], newLine, "")
+	} else {
+		lines = append(lines, newLine)
+	}
+	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")), 0o600)
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -203,7 +206,10 @@ func (b *boundedOutput) lastNonEmptyLine() string {
 		tail := make([]byte, 0, len(s1[idx+1:])+len(t2))
 		tail = append(tail, s1[idx+1:]...)
 		tail = append(tail, t2...)
-		return string(bytes.TrimSpace(tail))
+		if line := bytes.TrimSpace(tail); len(line) > 0 {
+			return string(line)
+		}
+		return lastNonEmptyLineBytes(s1[:idx])
 	}
 	tail := make([]byte, 0, len(s1)+len(t2))
 	tail = append(tail, s1...)
@@ -219,6 +225,7 @@ type job struct {
 	startedAt  time.Time
 	finishedAt time.Time
 	output     boundedOutput
+	outputGen  uint64
 	lastLine   string
 	logPath    string
 	cancel     context.CancelFunc
@@ -249,7 +256,7 @@ func lastNonEmptyLineBytes(b []byte) string {
 func (j *job) snapshot() jobSnapshot {
 	out := j.output.String()
 	last := j.lastLine
-	if l := lastNonEmptyLine(out); l != "" {
+	if l := j.output.lastNonEmptyLine(); l != "" {
 		last = l
 	}
 	return jobSnapshot{
@@ -260,6 +267,24 @@ func (j *job) snapshot() jobSnapshot {
 		StartedAt:  j.startedAt,
 		FinishedAt: j.finishedAt,
 		Output:     out,
+		LastLine:   last,
+		LogPath:    j.logPath,
+		Truncated:  j.output.truncated,
+	}
+}
+
+func (j *job) summary() jobSnapshot {
+	last := j.lastLine
+	if l := j.output.lastNonEmptyLine(); l != "" {
+		last = l
+	}
+	return jobSnapshot{
+		ID:         j.id,
+		Command:    j.command,
+		Status:     j.status,
+		ExitCode:   j.exitCode,
+		StartedAt:  j.startedAt,
+		FinishedAt: j.finishedAt,
 		LastLine:   last,
 		LogPath:    j.logPath,
 		Truncated:  j.output.truncated,
@@ -296,6 +321,7 @@ type jobManager struct {
 	jobs         []*job // newest first
 	logDir       string
 	journal      io.Writer // nil by default; opt-in via --log-jobs-to-stderr / JDI_LOG_JOBS_TO_STDERR
+	onStart      func(int)
 	onUpdate     func()
 	onFinish     func(jobSnapshot)
 }
@@ -338,7 +364,13 @@ func (m *jobManager) loadHistory() {
 	m.mu.Lock()
 	maxID := 0
 	dirty := false
+	seenIDs := make(map[int]bool, len(recs))
 	for _, r := range recs {
+		if r.ID <= 0 || seenIDs[r.ID] {
+			dirty = true
+			continue
+		}
+		seenIDs[r.ID] = true
 		if r.ID > maxID {
 			maxID = r.ID
 		}
@@ -357,9 +389,11 @@ func (m *jobManager) loadHistory() {
 		logPath := ""
 		var out []byte
 		var truncated bool
-		if isPathInsideDir(m.logDir, r.LogPath) {
-			logPath = r.LogPath
-			out, truncated = readLogTail(m.logDir, logPath, maxJobOutputBytes)
+		if unlinkPath, ok := resolveUnlinkPathInsideDir(m.logDir, r.LogPath); ok && !m.isIndexPath(unlinkPath) {
+			logPath = unlinkPath
+			if resolved, ok := resolvePathInsideDir(m.logDir, logPath); ok && !m.isIndexPath(resolved) {
+				out, truncated = readLogTail(m.logDir, resolved, maxJobOutputBytes)
+			}
 		}
 		last := r.LastLine
 		if l := lastNonEmptyLineBytes(out); l != "" {
@@ -372,12 +406,16 @@ func (m *jobManager) loadHistory() {
 			exitCode:   exitCode,
 			startedAt:  r.StartedAt,
 			finishedAt: finished,
+			outputGen:  1,
 			lastLine:   last,
 			logPath:    logPath,
 		}
 		j.output.reset(out, truncated)
 		m.jobs = append(m.jobs, j)
 	}
+	slices.SortFunc(m.jobs, func(a, b *job) int {
+		return cmp.Compare(b.id, a.id)
+	})
 	m.nextID = maxID + 1
 	var (
 		saveSeq  uint64
@@ -393,10 +431,11 @@ func (m *jobManager) loadHistory() {
 }
 
 func readLogTail(logDir, path string, limit int) ([]byte, bool) {
-	if !isPathInsideDir(logDir, path) {
+	resolved, ok := resolvePathInsideDir(logDir, path)
+	if !ok {
 		return nil, false
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(resolved)
 	if err != nil {
 		return nil, false
 	}
@@ -446,12 +485,7 @@ func (m *jobManager) saveRecords(seq uint64, recs []jobRecord) {
 	if err != nil {
 		return
 	}
-	tmp := idxPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, idxPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeFileAtomic(idxPath, data, 0o600); err != nil {
 		return
 	}
 	m.lastSavedSeq = seq
@@ -513,17 +547,21 @@ func (m *jobManager) start(command string) int {
 		}
 	}
 	saveSeq, saveRecs := m.snapshotRecordsLocked()
+	onStart := m.onStart
 	onUpdate := m.onUpdate
 	journal := m.journal
 	m.mu.Unlock()
 
-	if removedLog != "" && isPathInsideDir(m.logDir, removedLog) {
-		_ = os.Remove(removedLog)
+	if removedLog != "" {
+		m.removeLogFile(removedLog)
 	}
 	m.saveRecords(saveSeq, saveRecs)
 
 	if journal != nil {
 		_, _ = fmt.Fprintf(journal, "[jdi job#%d] started: %s\n", id, command)
+	}
+	if onStart != nil {
+		onStart(id)
 	}
 	if onUpdate != nil {
 		onUpdate()
@@ -567,6 +605,7 @@ func (m *jobManager) run(ctx context.Context, j *job, logFile *os.File) {
 			j.exitCode = -1
 			if j.output.empty() {
 				j.output.write([]byte(err.Error()))
+				j.outputGen++
 			}
 		}
 	default:
@@ -607,7 +646,7 @@ type jobWriter struct {
 	logBytes  int64
 	logCapped bool
 	journal   io.Writer
-	lineBuf   string
+	lineBuf   bytes.Buffer
 	lastPush  time.Time
 }
 
@@ -630,17 +669,24 @@ func (w *jobWriter) Write(p []byte) (int, error) {
 		}
 	}
 
-	// Tee complete lines to journal when explicitly enabled.
-	if w.journal != nil {
-		w.lineBuf += string(p)
-		for {
-			idx := strings.IndexByte(w.lineBuf, '\n')
+	// Tee complete lines to journal when explicitly enabled without O(N^2) string concat.
+	if w.journal != nil && len(p) > 0 {
+		rem := p
+		for len(rem) > 0 {
+			idx := bytes.IndexByte(rem, '\n')
 			if idx < 0 {
+				w.writePartialJournal(rem)
 				break
 			}
-			line := w.lineBuf[:idx]
-			w.lineBuf = w.lineBuf[idx+1:]
-			_, _ = fmt.Fprintf(w.journal, "[jdi job#%d] %s\n", w.job.id, line)
+			line := rem[:idx]
+			rem = rem[idx+1:]
+			if w.lineBuf.Len() > 0 {
+				w.lineBuf.Write(line)
+				_, _ = fmt.Fprintf(w.journal, "[jdi job#%d] %s\n", w.job.id, w.lineBuf.Bytes())
+				w.lineBuf.Reset()
+			} else {
+				_, _ = fmt.Fprintf(w.journal, "[jdi job#%d] %s\n", w.job.id, line)
+			}
 		}
 	}
 
@@ -651,6 +697,9 @@ func (w *jobWriter) Write(p []byte) (int, error) {
 
 	w.mgr.mu.Lock()
 	w.job.output.write(p)
+	if len(p) > 0 {
+		w.job.outputGen++
+	}
 	var onUpdate func()
 	if shouldNotify {
 		onUpdate = w.mgr.onUpdate
@@ -664,13 +713,42 @@ func (w *jobWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (w *jobWriter) writePartialJournal(p []byte) {
+	for len(p) > 0 {
+		space := maxJobOutputBytes - w.lineBuf.Len()
+		if space <= 0 {
+			_, _ = fmt.Fprintf(w.journal, "[jdi job#%d] %s\n", w.job.id, w.lineBuf.Bytes())
+			w.lineBuf.Reset()
+			space = maxJobOutputBytes
+		}
+		if len(p) <= space {
+			w.lineBuf.Write(p)
+			return
+		}
+		w.lineBuf.Write(p[:space])
+		_, _ = fmt.Fprintf(w.journal, "[jdi job#%d] %s\n", w.job.id, w.lineBuf.Bytes())
+		w.lineBuf.Reset()
+		p = p[space:]
+	}
+}
+
 func (w *jobWriter) flushJournal() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.journal != nil && w.lineBuf != "" {
-		_, _ = fmt.Fprintf(w.journal, "[jdi job#%d] %s\n", w.job.id, w.lineBuf)
-		w.lineBuf = ""
+	if w.journal != nil && w.lineBuf.Len() > 0 {
+		_, _ = fmt.Fprintf(w.journal, "[jdi job#%d] %s\n", w.job.id, w.lineBuf.Bytes())
+		w.lineBuf.Reset()
 	}
+}
+
+func (m *jobManager) listSummary() []jobSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]jobSnapshot, len(m.jobs))
+	for i, j := range m.jobs {
+		out[i] = j.summary()
+	}
+	return out
 }
 
 func (m *jobManager) list() []jobSnapshot {
@@ -692,6 +770,24 @@ func (m *jobManager) get(id int) (jobSnapshot, bool) {
 		}
 	}
 	return jobSnapshot{}, false
+}
+
+// getIfChanged avoids copying j.output when knownGen matches j.outputGen.
+func (m *jobManager) getIfChanged(id int, knownGen uint64, cachedOutput string) (jobSnapshot, uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.jobs {
+		if j.id == id {
+			if j.outputGen == knownGen && knownGen != 0 {
+				snap := j.summary()
+				snap.Output = cachedOutput
+				return snap, j.outputGen, true
+			}
+			snap := j.snapshot()
+			return snap, j.outputGen, true
+		}
+	}
+	return jobSnapshot{}, 0, false
 }
 
 func (m *jobManager) cancel(id int) {
@@ -728,8 +824,8 @@ func (m *jobManager) remove(id int) {
 		}
 	}
 	m.mu.Unlock()
-	if removedLog != "" && isPathInsideDir(m.logDir, removedLog) {
-		_ = os.Remove(removedLog)
+	if removedLog != "" {
+		m.removeLogFile(removedLog)
 	}
 	if removed {
 		m.saveRecords(saveSeq, saveRecs)
@@ -737,6 +833,55 @@ func (m *jobManager) remove(id int) {
 	if onUpdate != nil {
 		onUpdate()
 	}
+}
+
+// isIndexPath reports whether target matches m.indexPath() either lexically
+// (unfollowed leaf, protecting a symlinked index.json) or after symlink
+// resolution (blocking sym.log -> index.json reads/deletions), failing closed on error.
+func (m *jobManager) isIndexPath(target string) bool {
+	idxPath := m.indexPath()
+	if idxPath == "" {
+		return false
+	}
+	unfollowed, ok := resolveUnlinkPathInsideDir(m.logDir, idxPath)
+	if !ok {
+		return true
+	}
+	followed, err := resolvePathComponentwise(idxPath)
+	if err != nil {
+		return true
+	}
+	matchPath := func(a, b string) bool {
+		if a == b {
+			return true
+		}
+		if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && strings.EqualFold(a, b) {
+			return true
+		}
+		if ai, err1 := os.Lstat(a); err1 == nil {
+			if bi, err2 := os.Lstat(b); err2 == nil && os.SameFile(ai, bi) {
+				return true
+			}
+		}
+		return false
+	}
+	if matchPath(target, unfollowed) || matchPath(target, followed) {
+		return true
+	}
+	if ti, err1 := os.Stat(target); err1 == nil {
+		if ii, err2 := os.Stat(idxPath); err2 == nil && os.SameFile(ti, ii) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *jobManager) removeLogFile(path string) {
+	target, ok := resolveUnlinkPathInsideDir(m.logDir, path)
+	if !ok || m.isIndexPath(target) {
+		return
+	}
+	_ = os.Remove(target)
 }
 
 func (m *jobManager) runningCount() int {

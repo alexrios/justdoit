@@ -29,8 +29,8 @@ func TestFrecencyRoundTripAndRanking(t *testing.T) {
 	}
 
 	// Ensure no leftover .tmp file after atomic rename.
-	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-		t.Fatalf("expected no .tmp file, err=%v", err)
+	if matches, err := filepath.Glob(path + ".*.tmp"); err != nil || len(matches) > 0 {
+		t.Fatalf("expected no .tmp file, matches=%v err=%v", matches, err)
 	}
 
 	// Reload into a fresh store and verify ordering.

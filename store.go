@@ -11,10 +11,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
+	"runtime"
 	"slices"
 	"strings"
-	"unicode"
 	"uuid"
 
 	"github.com/egoist/mygo"
@@ -164,9 +163,7 @@ func resolveSiteURL(tmpl, query string) string {
 		return tmpl
 	}
 	if query != "" {
-		esc := url.QueryEscape(query)
-		out := strings.ReplaceAll(tmpl, "%s", esc)
-		return strings.ReplaceAll(out, "{query}", esc)
+		return substituteSearchTemplate(tmpl, query)
 	}
 	// Empty query: remove the placeholder cleanly (e.g. "?q=%s" -> "").
 	out := strings.ReplaceAll(tmpl, "%s", "")
@@ -191,20 +188,66 @@ func resolveSiteURL(tmpl, query string) string {
 	return out
 }
 
-func defaultNotesPath() string {
-	return filepath.Join(defaultConfigDir(), "notes.txt")
-}
-
-func defaultPromptsDir() string {
-	return filepath.Join(defaultConfigDir(), "prompts")
-}
-
-func defaultSitesPath() string {
-	return filepath.Join(defaultConfigDir(), "sites.txt")
+func substituteSearchTemplate(tmpl, query string) string {
+	// Split #fragment first so RFC 3986 path/fragment segments use PathEscape (%20)
+	// and only the ?query segment uses QueryEscape (+).
+	var fragPart string
+	if hash := strings.IndexByte(tmpl, '#'); hash >= 0 {
+		fragPart = tmpl[hash:]
+		tmpl = tmpl[:hash]
+		fragEsc := url.PathEscape(query)
+		fragPart = strings.ReplaceAll(fragPart, "%s", fragEsc)
+		fragPart = strings.ReplaceAll(fragPart, "{query}", fragEsc)
+	}
+	pathEsc := url.PathEscape(query)
+	if q := strings.IndexByte(tmpl, '?'); q >= 0 {
+		pathPart, queryPart := tmpl[:q], tmpl[q:]
+		pathPart = strings.ReplaceAll(pathPart, "%s", pathEsc)
+		pathPart = strings.ReplaceAll(pathPart, "{query}", pathEsc)
+		qEsc := url.QueryEscape(query)
+		queryPart = strings.ReplaceAll(queryPart, "%s", qEsc)
+		queryPart = strings.ReplaceAll(queryPart, "{query}", qEsc)
+		return pathPart + queryPart + fragPart
+	}
+	tmpl = strings.ReplaceAll(tmpl, "%s", pathEsc)
+	tmpl = strings.ReplaceAll(tmpl, "{query}", pathEsc)
+	return tmpl + fragPart
 }
 
 func defaultCommandsPath() string {
 	return filepath.Join(defaultConfigDir(), "commands.json")
+}
+
+// writeFileAtomic writes data to a uniquely named temporary file in the same
+// directory as path, sets perm, and atomically renames it into place.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 type savedCommand struct {
@@ -238,15 +281,7 @@ func writeSavedCommands(path string, cmds []savedCommand) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return writeFileAtomic(path, data, 0o600)
 }
 
 // loadCommands parses a JSON array saved-commands file (commands.json).
@@ -296,6 +331,12 @@ func loadCommands(path string) ([]entry, string) {
 
 // saveCommand appends a new command bookmark or replaces lineNum (1-based index into commands.json) atomically.
 func saveCommand(path string, lineNum int, title, cmd, desc string) error {
+	return saveCommandByID(path, "", lineNum, title, cmd, desc)
+}
+
+// saveCommandByID updates the saved command matching cmdID when non-empty,
+// falling back to 1-based lineNum, or appends a new entry.
+func saveCommandByID(path, cmdID string, lineNum int, title, cmd, desc string) error {
 	title = strings.TrimSpace(title)
 	cmd = strings.TrimSpace(cmd)
 	desc = strings.TrimSpace(desc)
@@ -317,9 +358,10 @@ func saveCommand(path string, lineNum int, title, cmd, desc string) error {
 		return err
 	}
 
-	if lineNum >= 1 && lineNum <= len(cmds) {
-		cmds[lineNum-1] = savedCommand{
-			ID:          cmp.Or(cmds[lineNum-1].ID, uuid.New().String()),
+	idx := findSavedCommandIndex(cmds, cmdID, lineNum)
+	if idx >= 0 {
+		cmds[idx] = savedCommand{
+			ID:          cmp.Or(cmds[idx].ID, uuid.New().String()),
 			Title:       title,
 			Command:     cmd,
 			Description: desc,
@@ -335,19 +377,41 @@ func saveCommand(path string, lineNum int, title, cmd, desc string) error {
 	return writeSavedCommands(path, cmds)
 }
 
+func findSavedCommandIndex(cmds []savedCommand, cmdID string, lineNum int) int {
+	if cmdID != "" {
+		for i, sc := range cmds {
+			if sc.ID == cmdID {
+				return i
+			}
+		}
+		return -1
+	}
+	if lineNum >= 1 && lineNum <= len(cmds) {
+		return lineNum - 1
+	}
+	return -1
+}
+
 // deleteCommand removes the 1-based entry index from commands.json atomically.
 func deleteCommand(path string, lineNum int) error {
-	if path == "" || lineNum < 1 {
+	return deleteCommandByID(path, "", lineNum)
+}
+
+// deleteCommandByID removes the saved command matching cmdID when non-empty,
+// falling back to 1-based lineNum, atomically.
+func deleteCommandByID(path, cmdID string, lineNum int) error {
+	if path == "" || (cmdID == "" && lineNum < 1) {
 		return errors.New("invalid command reference")
 	}
 	cmds, err := readSavedCommands(path)
 	if err != nil {
 		return err
 	}
-	if lineNum > len(cmds) {
+	idx := findSavedCommandIndex(cmds, cmdID, lineNum)
+	if idx < 0 {
 		return errors.New("command not found")
 	}
-	cmds = slices.Delete(cmds, lineNum-1, lineNum)
+	cmds = slices.Delete(cmds, idx, idx+1)
 	return writeSavedCommands(path, cmds)
 }
 
@@ -380,11 +444,10 @@ func loadSites(path string) ([]entry, string) {
 
 	base := filepath.Base(path)
 	var out []entry
+	usedIDs := map[string]bool{}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	lineNum := 0
 	for scanner.Scan() {
-		lineNum++
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -414,7 +477,7 @@ func loadSites(path string) ([]entry, string) {
 		}
 		e := entry{
 			Kind:       kindSite,
-			ID:         fmt.Sprintf("site:%d:%s", lineNum, u),
+			ID:         uniqueEntryID(usedIDs, "site:"+u),
 			Title:      title,
 			Detail:     detail,
 			Value:      u,
@@ -448,11 +511,10 @@ func loadSnippets(path string) ([]entry, string) {
 
 	base := filepath.Base(path)
 	var out []entry
+	usedIDs := map[string]bool{}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	lineNum := 0
 	for scanner.Scan() {
-		lineNum++
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -473,7 +535,7 @@ func loadSnippets(path string) ([]entry, string) {
 		}
 		e := entry{
 			Kind:   kindSnippet,
-			ID:     fmt.Sprintf("snip:%d:%s", lineNum, title),
+			ID:     uniqueEntryID(usedIDs, "snip:"+title),
 			Title:  title,
 			Detail: firstLine(val),
 			Value:  val,
@@ -611,51 +673,235 @@ func parseTags(s string) []string {
 	return out
 }
 
-var slugRe = regexp.MustCompile(`[^a-z0-9]+`)
+const maxSlugLen = 64
 
 func slugify(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	var b strings.Builder
+	b.Grow(min(len(s), maxSlugLen))
+	pendingDash := false
 	for _, r := range s {
-		if r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
+		isASCIIAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isASCIIAlnum {
+			if pendingDash && b.Len() > 0 {
+				if b.Len()+1 >= maxSlugLen {
+					break
+				}
+				b.WriteByte('-')
+			}
+			if b.Len() >= maxSlugLen {
+				break
+			}
+			b.WriteByte(byte(r))
+			pendingDash = false
+		} else if b.Len() > 0 {
+			pendingDash = true
 		}
 	}
-	out := strings.Trim(slugRe.ReplaceAllString(b.String(), "-"), "-")
+	out := strings.TrimRight(b.String(), "-")
 	if out == "" {
 		return "prompt"
 	}
 	return out
 }
 
-// isPathInsideDir reports whether path resolves strictly inside dir
-// after cleaning both paths as absolute paths.
-func isPathInsideDir(dir, path string) bool {
+func splitPathComponents(p string) []string {
+	// Normalize both '/' and '\' on Windows so intermediate forward-slash symlinks cannot evade Lstat.
+	var parts []string
+	for part := range strings.SplitSeq(filepath.ToSlash(p), "/") {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return parts
+}
+
+// resolvePathComponentwise resolves path strictly left-to-right like POSIX
+// path traversal, expanding symlinks (including dangling ones) BEFORE
+// evaluating ".." so "<symlink>/.." cannot collapse lexically.
+func resolvePathComponentwise(p string) (string, error) {
+	sep := string(filepath.Separator)
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		if strings.HasPrefix(p, sep) || strings.HasPrefix(p, "/") {
+			// Volume-less rooted path on Windows (e.g. "\Windows\System32").
+			p = filepath.VolumeName(wd) + p
+		} else if v := filepath.VolumeName(p); v != "" {
+			// Drive-relative path on Windows (e.g. "D:secret").
+			base, err := filepath.Abs(v + ".")
+			if err != nil {
+				return "", err
+			}
+			p = base + sep + p[len(v):]
+		} else {
+			// Concatenate without filepath.Join so "<symlink>/.." is not pre-cleaned.
+			p = wd + sep + p
+		}
+	}
+	const maxSymlinkHops = 40
+	hops := 0
+	vol := filepath.VolumeName(p)
+	cur := vol + sep
+	rest := splitPathComponents(p[len(vol):])
+	for len(rest) > 0 {
+		comp := rest[0]
+		rest = rest[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			parent := filepath.Dir(cur)
+			if len(parent) >= len(vol+sep) {
+				cur = parent
+			} else {
+				cur = vol + sep
+			}
+			continue
+		}
+		next := filepath.Join(cur, comp)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				cur = next
+				continue
+			}
+			return "", err
+		}
+		// On Windows (Go 1.23+), NTFS directory junctions report ModeIrregular instead of ModeSymlink,
+		// as do non-link reparse points like OneDrive cloud placeholders (where Readlink returns ErrNotExist).
+		isSymlink := fi.Mode()&os.ModeSymlink != 0
+		isWinIrregular := !isSymlink && runtime.GOOS == "windows" && fi.Mode()&os.ModeIrregular != 0
+		if isSymlink || isWinIrregular {
+			target, err := os.Readlink(next)
+			if err != nil {
+				if isWinIrregular && errors.Is(err, os.ErrNotExist) {
+					cur = next
+					continue
+				}
+				return "", err
+			}
+			hops++
+			if hops > maxSymlinkHops {
+				return "", errors.New("too many levels of symbolic links")
+			}
+			if filepath.IsAbs(target) {
+				tVol := filepath.VolumeName(target)
+				vol = tVol
+				cur = tVol + sep
+				rest = append(splitPathComponents(target[len(tVol):]), rest...)
+			} else if strings.HasPrefix(target, sep) || strings.HasPrefix(target, "/") {
+				// Root-relative symlink target (e.g. "\outside\file" on Windows).
+				cur = vol + sep
+				rest = append(splitPathComponents(target), rest...)
+			} else if tVol := filepath.VolumeName(target); tVol != "" {
+				// Drive-relative symlink target on Windows (e.g. "D:outside\file").
+				base, err := filepath.Abs(tVol + ".")
+				if err != nil {
+					return "", err
+				}
+				vol = tVol
+				cur = tVol + sep
+				prefix := append(splitPathComponents(base[len(tVol):]), splitPathComponents(target[len(tVol):])...)
+				rest = append(prefix, rest...)
+			} else {
+				rest = append(splitPathComponents(target), rest...)
+			}
+			continue
+		}
+		cur = next
+	}
+	return filepath.Clean(cur), nil
+}
+
+// resolvePathInsideDir verifies that path resolves strictly inside dir
+// following POSIX left-to-right symlink semantics (including dangling symlinks
+// and "<symlink>/.."), returning the canonical resolved path.
+func resolvePathInsideDir(dir, path string) (string, bool) {
 	if dir == "" || path == "" {
-		return false
+		return "", false
 	}
-	absDir, err := filepath.Abs(filepath.Clean(dir))
+	absDir, err := resolvePathComponentwise(dir)
 	if err != nil {
-		return false
+		return "", false
 	}
-	absPath, err := filepath.Abs(filepath.Clean(path))
+	absPath, err := resolvePathComponentwise(path)
 	if err != nil {
-		return false
+		return "", false
 	}
 	rel, err := filepath.Rel(absDir, absPath)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
+		return "", false
 	}
-	return true
+	return absPath, true
+}
+
+// isPathInsideDir reports whether path resolves strictly inside dir.
+func isPathInsideDir(dir, path string) bool {
+	_, ok := resolvePathInsideDir(dir, path)
+	return ok
+}
+
+// resolveUnlinkPathInsideDir resolves only the parent directory of path
+// (without following a symlink at the final leaf), returning a safe path
+// strictly inside dir so os.Remove unlinks a symlink itself rather than its target.
+func resolveUnlinkPathInsideDir(dir, path string) (string, bool) {
+	if dir == "" || path == "" {
+		return "", false
+	}
+	sep := string(filepath.Separator)
+	// Reject trailing separator (cannot unlink a directory path via leaf split).
+	if strings.HasSuffix(path, sep) || strings.HasSuffix(path, "/") {
+		return "", false
+	}
+	cut := strings.LastIndexAny(path, sep+"/")
+	vol := filepath.VolumeName(path)
+	if vol != "" && cut < len(vol) {
+		// Reject drive-relative paths like "C:important.md".
+		return "", false
+	}
+	var parent, base string
+	if cut < 0 {
+		parent, base = ".", path
+	} else {
+		parent, base = path[:cut], path[cut+1:]
+		if parent == "" {
+			parent = sep
+		} else if vol != "" && cut == len(vol) {
+			// Preserve root separator on Windows drive-root paths (e.g. "C:\file").
+			parent = vol + sep
+		}
+	}
+	if base == "" || base == "." || base == ".." || filepath.VolumeName(base) != "" {
+		return "", false
+	}
+	absDir, err := resolvePathComponentwise(dir)
+	if err != nil {
+		return "", false
+	}
+	absParent, err := resolvePathComponentwise(parent)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(absDir, absParent)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
+		return "", false
+	}
+	return filepath.Join(absParent, base), true
+}
+
+func sanitizeFrontmatterField(s string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s))
 }
 
 // savePrompt writes a prompt markdown file atomically.
 // If existingPath is non-empty and inside dir, it overwrites that file.
 func savePrompt(dir, existingPath, title, desc, tagsRaw, body string) (string, error) {
-	title = strings.TrimSpace(title)
-	desc = strings.TrimSpace(desc)
+	title = sanitizeFrontmatterField(title)
+	desc = sanitizeFrontmatterField(desc)
+	tagsRaw = sanitizeFrontmatterField(tagsRaw)
 	body = strings.TrimSpace(body)
 	if title == "" {
 		return "", errors.New("title is required")
@@ -666,22 +912,40 @@ func savePrompt(dir, existingPath, title, desc, tagsRaw, body string) (string, e
 	if dir == "" {
 		return "", errors.New("prompts directory is not configured")
 	}
-	if existingPath != "" && !isPathInsideDir(dir, existingPath) {
-		return "", fmt.Errorf("prompt path %q is outside prompts directory %q", existingPath, dir)
+	var resolvedExisting string
+	if existingPath != "" {
+		var ok bool
+		resolvedExisting, ok = resolvePathInsideDir(dir, existingPath)
+		if !ok {
+			return "", fmt.Errorf("prompt path %q is outside prompts directory %q", existingPath, dir)
+		}
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
+	canonDir, err := resolvePathComponentwise(dir)
+	if err != nil {
+		return "", err
+	}
 
-	target := existingPath
+	target := resolvedExisting
 	if target == "" {
 		base := slugify(title)
-		target = filepath.Join(dir, base+".md")
-		for i := 2; ; i++ {
-			if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		const maxAttempts = 10000
+		candidate := filepath.Join(canonDir, base+".md")
+		for i := 2; i <= maxAttempts; i++ {
+			_, err := os.Lstat(candidate)
+			if errors.Is(err, os.ErrNotExist) {
+				target = candidate
 				break
 			}
-			target = filepath.Join(dir, fmt.Sprintf("%s-%d.md", base, i))
+			if err != nil {
+				return "", err
+			}
+			candidate = filepath.Join(canonDir, fmt.Sprintf("%s-%d.md", base, i))
+		}
+		if target == "" {
+			return "", fmt.Errorf("could not allocate unique prompt filename for %q", title)
 		}
 	}
 
@@ -699,22 +963,21 @@ func savePrompt(dir, existingPath, title, desc, tagsRaw, body string) (string, e
 	content.WriteString(body)
 	content.WriteByte('\n')
 
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content.String()), 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeFileAtomic(target, []byte(content.String()), 0o600); err != nil {
 		return "", err
 	}
 	return target, nil
 }
 
-func deletePrompt(path string) error {
+func deletePrompt(dir, path string) error {
 	if path == "" {
 		return errors.New("prompt has no backing file")
 	}
-	return os.Remove(path)
+	target, ok := resolveUnlinkPathInsideDir(dir, path)
+	if !ok {
+		return fmt.Errorf("prompt path %q is outside prompts directory %q", path, dir)
+	}
+	return os.Remove(target)
 }
 
 func appToEntry(app mygo.InstalledApp) entry {
@@ -738,6 +1001,20 @@ func shortAppWhere(app mygo.InstalledApp) string {
 		return id
 	}
 	return filepath.Base(app.Path)
+}
+
+func uniqueEntryID(used map[string]bool, base string) string {
+	if !used[base] {
+		used[base] = true
+		return base
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s#%d", base, n)
+		if !used[cand] {
+			used[cand] = true
+			return cand
+		}
+	}
 }
 
 func firstLine(s string) string {

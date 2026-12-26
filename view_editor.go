@@ -15,14 +15,7 @@ func (l *launcher) editorView(c *ui.Context, t *ui.Theme) {
 		heading = "Edit Prompt"
 	}
 
-	bg := t.Background
-	borderCol := t.Border
-	if !c.Preferences().ReduceTransparency && !c.Vibrancy() {
-		bg = t.Background.Alpha(0.78)
-		if t.Dark {
-			borderCol = ui.RGBA(255, 255, 255, 0.14)
-		}
-	}
+	bg, borderCol := modalPanelColors(c, t)
 	ui.Column(c).
 		Fill().
 		Padding(16, 18).
@@ -104,14 +97,7 @@ func (l *launcher) commandEditorView(c *ui.Context, t *ui.Theme) {
 		heading = "Edit Saved Command"
 	}
 
-	bg := t.Background
-	borderCol := t.Border
-	if !c.Preferences().ReduceTransparency && !c.Vibrancy() {
-		bg = t.Background.Alpha(0.78)
-		if t.Dark {
-			borderCol = ui.RGBA(255, 255, 255, 0.14)
-		}
-	}
+	bg, borderCol := modalPanelColors(c, t)
 
 	ui.Column(c).
 		Fill().

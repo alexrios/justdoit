@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -36,11 +37,13 @@ type config struct {
 	showOnBoot      bool
 	hideOnBlur      bool
 	logJobsToStderr bool
+	settingsPath    string
 }
 
 type commandEditorState struct {
 	open        bool
-	lineNum     int // 0 for new bookmark, 1-based for edit
+	commandID   string // stable UUID in commands.json when editing
+	lineNum     int    // 0 for new bookmark, 1-based fallback for edit
 	title       string
 	command     string
 	desc        string
@@ -80,12 +83,22 @@ type launcher struct {
 	loadingApps    bool
 	reloadGen      uint64
 	icons          map[string]*ui.Bitmap
+	iconLoading    map[string]bool
 	frecency       *frecencyStore
 
-	jobs           *jobManager
-	activeJobID    int
-	showHelp       bool
-	cmdEditor      commandEditorState
+	jobs            *jobManager
+	activeJobID     int
+	activeJobAtomic atomic.Int64
+	lastJobID       int
+	lastJobGen      uint64
+	lastJobOut      string
+	winAtomic       atomic.Pointer[mygo.Window]
+	showHelp        bool
+	showSettings     bool
+	settingsShortcut string
+	settingsErr      string
+	settingsInput    ui.Handle
+	cmdEditor        commandEditorState
 	cmdEditorTitle ui.Handle
 
 	mode          viewMode
@@ -123,7 +136,8 @@ func newLauncher(cfg config) *launcher {
 	l := &launcher{
 		cfg:      cfg,
 		paste:    detectPasteBackend(),
-		icons:    map[string]*ui.Bitmap{},
+		icons:       map[string]*ui.Bitmap{},
+		iconLoading: map[string]bool{},
 		jobs:     newJobManagerWithDir(defaultJobsLogDir(), journal),
 		frecency: newFrecencyStore(statePath),
 	}
@@ -131,8 +145,11 @@ func newLauncher(cfg config) *launcher {
 		log.Printf("loading state.json: %v", err)
 	}
 	l.list.Selected = &l.chosen
+	l.jobs.onStart = func(id int) {
+		l.setActiveJobID(id)
+	}
 	l.jobs.onUpdate = func() {
-		if win := l.win; win != nil && win.IsVisible() {
+		if win := l.winAtomic.Load(); win != nil && win.IsVisible() {
 			win.Update(func() {
 				l.rebuildAll()
 				l.applyFilter()
@@ -140,8 +157,9 @@ func newLauncher(cfg config) *launcher {
 		}
 	}
 	l.jobs.onFinish = func(snap jobSnapshot) {
-		hidden := l.win == nil || !l.win.IsVisible()
-		if hidden || l.activeJobID != snap.ID {
+		win := l.winAtomic.Load()
+		hidden := win == nil || !win.IsVisible()
+		if hidden || int(l.activeJobAtomic.Load()) != snap.ID {
 			title := fmt.Sprintf("Command %s", strings.ToLower(snap.Status.label()))
 			if snap.Status == jobFailed {
 				title = fmt.Sprintf("Command failed (exit %d)", snap.ExitCode)
@@ -267,8 +285,49 @@ func (l *launcher) recordUsage(id string) {
 	}()
 }
 
+func (l *launcher) setActiveJobID(id int) {
+	l.activeJobID = id
+	l.activeJobAtomic.Store(int64(id))
+}
+
+func (l *launcher) focusInputIfMain(c *ui.Context) {
+	if !l.editor.open && !l.cmdEditor.open && l.activeJobID == 0 {
+		l.input.Focus(c)
+	}
+}
+
+func modalPanelColors(c *ui.Context, t *ui.Theme) (bg, border ui.Color) {
+	bg = t.Background
+	border = t.Border
+	if !c.Preferences().ReduceTransparency && !c.Vibrancy() {
+		bg = t.Background.Alpha(0.78)
+		if t.Dark {
+			border = ui.RGBA(255, 255, 255, 0.14)
+		}
+	}
+	return bg, border
+}
+
+func iconActionButton(c *ui.Context, t *ui.Theme, icon *ui.SVG, label, tooltip string, muted bool) bool {
+	col := t.Text
+	if muted {
+		col = t.TextMuted
+	}
+	btn := ui.ButtonBase(c).
+		Label(label).
+		Tooltip(tooltip).
+		Padding(6, 8).
+		Radius(6).
+		Border(1, t.Border).
+		Background(t.Background).
+		Children(func() {
+			ui.Icon(c, icon).FontSize(13).TextColor(col)
+		})
+	return btn.Clicked()
+}
+
 func (l *launcher) rebuildAll() {
-	jobSnaps := l.jobs.list()
+	jobSnaps := l.jobs.listSummary()
 	now := time.Now()
 	total := len(jobSnaps) + len(l.commands) + len(l.snippets) + len(l.prompts) + len(l.sites) + len(l.apps)
 	all := make([]entry, 0, total)
@@ -278,7 +337,6 @@ func (l *launcher) rebuildAll() {
 			ID:        fmt.Sprintf("job:%d", j.ID),
 			Title:     j.Command,
 			Detail:    j.detail(now),
-			Value:     j.Output,
 			Source:    j.Status.label(),
 			JobID:     j.ID,
 			JobStatus: j.Status,
@@ -370,10 +428,10 @@ func (l *launcher) runCommand(cmd string) {
 	}
 	id := l.jobs.start(cmd)
 	if id > 0 {
+		l.setActiveJobID(id)
 		l.query = ""
 		l.rebuildAll()
 		l.applyFilter()
-		l.activeJobID = id
 	}
 }
 
@@ -428,13 +486,7 @@ func (l *launcher) activate(autoPaste bool) {
 			}
 		}
 	case kindRun:
-		id := l.jobs.start(e.Value)
-		if id > 0 {
-			l.query = ""
-			l.rebuildAll()
-			l.applyFilter()
-			l.activeJobID = id
-		}
+		l.runCommand(e.Value)
 	case kindCommand:
 		if autoPaste {
 			l.runCommand(e.Value)
@@ -449,11 +501,15 @@ func (l *launcher) activate(autoPaste bool) {
 		}
 	case kindJob:
 		if autoPaste {
-			l.activeJobID = e.JobID
+			l.setActiveJobID(e.JobID)
 		} else {
 			l.statusMsg = "Copied output"
+			out := e.Value
+			if snap, ok := l.jobs.get(e.JobID); ok {
+				out = snap.Output
+			}
 			if l.onCopy != nil {
-				l.onCopy(e.Value)
+				l.onCopy(out)
 			}
 			if l.onHide != nil {
 				l.onHide()
@@ -524,8 +580,15 @@ func (l *launcher) saveEditor() {
 	l.modeIdx = int(modePrompts)
 	l.query = ""
 	l.reloadFiles()
+	savedInfo, savedInfoErr := os.Stat(savedPath)
 	for i, e := range l.filtered {
-		if e.Path == savedPath {
+		matched := e.Path == savedPath
+		if !matched && savedInfoErr == nil && e.Path != "" {
+			if info, err := os.Stat(e.Path); err == nil {
+				matched = os.SameFile(savedInfo, info)
+			}
+		}
+		if matched {
 			l.list.Choose(i)
 			l.list.ScrollIntoView(i)
 			break
@@ -547,7 +610,7 @@ func (l *launcher) removePrompt(e entry) {
 	if l.onConfirm != nil && !l.onConfirm("Delete prompt?", fmt.Sprintf("Remove %q from %s?", e.Title, filepath.Base(l.cfg.promptsDir))) {
 		return
 	}
-	if err := deletePrompt(e.Path); err != nil {
+	if err := deletePrompt(l.cfg.promptsDir, e.Path); err != nil {
 		l.statusMsg = "Delete failed: " + err.Error()
 		return
 	}
@@ -557,8 +620,8 @@ func (l *launcher) removePrompt(e entry) {
 
 func (l *launcher) openSaveCommand(cmd string, fromJobID int) {
 	title := strings.TrimSpace(cmd)
-	if len(title) > 36 {
-		title = strings.TrimSpace(title[:36])
+	if r := []rune(title); len(r) > 36 {
+		title = strings.TrimSpace(string(r[:36]))
 	}
 	l.cmdEditor = commandEditorState{
 		open:        true,
@@ -578,17 +641,18 @@ func (l *launcher) openEditCommand(e entry) {
 		desc = ""
 	}
 	l.cmdEditor = commandEditorState{
-		open:    true,
-		lineNum: e.LineNum,
-		title:   e.Title,
-		command: e.Value,
-		desc:    desc,
+		open:      true,
+		commandID: e.CommandID,
+		lineNum:   e.LineNum,
+		title:     e.Title,
+		command:   e.Value,
+		desc:      desc,
 	}
 	l.cmdEditorTitle.Focus()
 }
 
 func (l *launcher) saveCmdEditor() {
-	if err := saveCommand(l.cfg.commandsPath, l.cmdEditor.lineNum, l.cmdEditor.title, l.cmdEditor.command, l.cmdEditor.desc); err != nil {
+	if err := saveCommandByID(l.cfg.commandsPath, l.cmdEditor.commandID, l.cmdEditor.lineNum, l.cmdEditor.title, l.cmdEditor.command, l.cmdEditor.desc); err != nil {
 		l.cmdEditor.errMsg = err.Error()
 		return
 	}
@@ -597,7 +661,7 @@ func (l *launcher) saveCmdEditor() {
 	l.cmdEditor = commandEditorState{}
 	l.reloadFiles()
 	if returnJobID != 0 {
-		l.activeJobID = returnJobID
+		l.setActiveJobID(returnJobID)
 		l.statusMsg = "Saved command"
 		return
 	}
@@ -619,20 +683,20 @@ func (l *launcher) cancelCmdEditor() {
 	returnJobID := l.cmdEditor.returnJobID
 	l.cmdEditor = commandEditorState{}
 	if returnJobID != 0 {
-		l.activeJobID = returnJobID
+		l.setActiveJobID(returnJobID)
 		return
 	}
 	l.input.Focus()
 }
 
 func (l *launcher) removeCommand(e entry) {
-	if e.Kind != kindCommand || e.Path == "" || e.LineNum < 1 {
+	if e.Kind != kindCommand || e.Path == "" || (e.CommandID == "" && e.LineNum < 1) {
 		return
 	}
 	if l.onConfirm != nil && !l.onConfirm("Delete saved command?", fmt.Sprintf("Remove %q from %s?", e.Title, filepath.Base(l.cfg.commandsPath))) {
 		return
 	}
-	if err := deleteCommand(e.Path, e.LineNum); err != nil {
+	if err := deleteCommandByID(e.Path, e.CommandID, e.LineNum); err != nil {
 		l.statusMsg = "Delete failed: " + err.Error()
 		return
 	}
@@ -644,19 +708,34 @@ func (l *launcher) iconForApp(e entry) *ui.Bitmap {
 	if e.App == nil || e.App.Path == "" {
 		return nil
 	}
-	if b, ok := l.icons[e.App.Path]; ok {
+	path := e.App.Path
+	if b, ok := l.icons[path]; ok {
 		return b
 	}
+	if l.win == nil || l.iconLoading[path] {
+		return nil
+	}
+	if l.iconLoading == nil {
+		l.iconLoading = map[string]bool{}
+	}
+	l.iconLoading[path] = true
 	scale := 1.0
 	for _, d := range mygo.Screen.Displays() {
 		scale = max(scale, d.ScaleFactor)
 	}
-	var bmp *ui.Bitmap
-	if data, err := mygo.Shell.FileIcon(e.App.Path, int(rowIconSize*scale)); err == nil {
-		bmp, _ = ui.DecodeBitmap(data)
-	}
-	l.icons[e.App.Path] = bmp
-	return bmp
+	px := int(rowIconSize * scale)
+	win := l.win
+	go func() {
+		var bmp *ui.Bitmap
+		if data, err := mygo.Shell.FileIcon(path, px); err == nil {
+			bmp, _ = ui.DecodeBitmap(data)
+		}
+		win.Update(func() {
+			l.icons[path] = bmp
+			delete(l.iconLoading, path)
+		})
+	}()
+	return nil
 }
 
 func (l *launcher) ready() {
@@ -702,6 +781,7 @@ func (l *launcher) ready() {
 	}
 
 	l.win = win
+	l.winAtomic.Store(win)
 	warmUinput()
 	l.setUpTray()
 	if l.cfg.showOnBoot {
@@ -719,14 +799,54 @@ func (l *launcher) ready() {
 	})
 }
 
-func (l *launcher) setUpTray() {
-	tray, err := mygo.NewTray(mygo.TrayOptions{
-		Icon:           trayIcon(),
-		IconIsTemplate: true,
-		ToolTip:        "Just Do it!",
-	})
-	if err != nil {
-		log.Printf("no tray icon: %v", err)
+func (l *launcher) applyShortcut(shortcut string) error {
+	shortcut = strings.TrimSpace(shortcut)
+	prev := l.cfg.shortcut
+
+	// Capture prevRegistered before Register so retrying a previously failed binding
+	// (where cfg.shortcut == prev but IsRegistered == false) never unregisters the newly bound key.
+	prevRegistered := prev != "" && mygo.GlobalShortcut.IsRegistered(prev)
+	// jdi registers at most one global shortcut, so IsRegistered proves canonical equivalence with prev.
+	alreadyHeld := shortcut != "" && mygo.GlobalShortcut.IsRegistered(shortcut)
+	registeredNew := false
+	if shortcut != "" && !alreadyHeld {
+		// Register new shortcut before unregistering prev so typos/conflicts never drop the active binding.
+		if err := mygo.GlobalShortcut.Register(shortcut, l.toggle); err != nil {
+			return err
+		}
+		registeredNew = true
+	}
+
+	if err := saveShortcutSetting(l.cfg.settingsPath, shortcut); err != nil {
+		if registeredNew {
+			mygo.GlobalShortcut.Unregister(shortcut)
+		}
+		return err
+	}
+
+	if prevRegistered && !alreadyHeld {
+		mygo.GlobalShortcut.Unregister(prev)
+	}
+
+	l.cfg.shortcut = shortcut
+	if shortcut == "" {
+		l.shortcutStatus = "disabled (use jdi toggle)"
+	} else {
+		l.shortcutStatus = shortcut
+	}
+	l.updateTrayMenu()
+	return nil
+}
+
+func (l *launcher) openSettings() {
+	l.showHelp = false
+	l.settingsShortcut = l.cfg.shortcut
+	l.settingsErr = ""
+	l.showSettings = true
+}
+
+func (l *launcher) updateTrayMenu() {
+	if l.tray == nil {
 		return
 	}
 	menu := mygo.NewMenu([]*mygo.MenuItem{
@@ -736,6 +856,10 @@ func (l *launcher) setUpTray() {
 			l.openNewPrompt()
 		}},
 		{Label: "Reload Files", Click: func(*mygo.MenuItem, *mygo.Window) { l.reloadFilesAsync() }},
+		{Label: "Global Shortcut…", Click: func(*mygo.MenuItem, *mygo.Window) {
+			l.show()
+			l.openSettings()
+		}},
 		mygo.Separator(),
 		{Label: "Open at Login", Type: mygo.MenuItemCheckbox, ID: "login", Checked: mygo.App.OpenAtLogin(),
 			Click: func(it *mygo.MenuItem, _ *mygo.Window) {
@@ -746,8 +870,27 @@ func (l *launcher) setUpTray() {
 		mygo.Separator(),
 		{Role: mygo.RoleQuit},
 	})
-	tray.SetMenu(menu)
+	l.tray.SetMenu(menu)
+}
+
+func (l *launcher) setUpTray() {
+	opts := mygo.TrayOptions{
+		ID:      "jdi",
+		ToolTip: "Just Do it!",
+	}
+	if runtime.GOOS == "darwin" {
+		opts.Title = "jdi!"
+	} else {
+		opts.Icon = trayIcon()
+		opts.IconIsTemplate = true
+	}
+	tray, err := mygo.NewTray(opts)
+	if err != nil {
+		log.Printf("no tray icon: %v", err)
+		return
+	}
 	l.tray = tray
+	l.updateTrayMenu()
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		if l.tray != nil {
 			l.tray.Destroy()
@@ -803,6 +946,10 @@ func (l *launcher) show() {
 		)
 	}
 	l.editor = promptEditorState{}
+	l.cmdEditor = commandEditorState{}
+	l.showHelp = false
+	l.showSettings = false
+	l.settingsErr = ""
 	l.query = ""
 	l.statusMsg = ""
 	l.rebuildAll()
@@ -850,6 +997,9 @@ func parseCommand(args []string) string {
 	if rest := fs.Args(); len(rest) > 0 {
 		return rest[0]
 	}
+	if cfg.showOnBoot {
+		return "show"
+	}
 	return "toggle"
 }
 
@@ -895,45 +1045,47 @@ func (l *launcher) view(c *ui.Context) {
 		root.Background(t.Background)
 	}
 
+	if c.Shortcut(ui.Cmd, ui.KeyComma) {
+		if l.showSettings {
+			l.showSettings = false
+			l.focusInputIfMain(c)
+		} else {
+			l.openSettings()
+		}
+	}
+
 	if c.Shortcut(ui.Ctrl, ui.KeyH) {
 		l.showHelp = !l.showHelp
-		if !l.showHelp && !l.editor.open && l.activeJobID == 0 {
-			l.input.Focus(c)
+		if l.showHelp {
+			l.showSettings = false
+		} else {
+			l.focusInputIfMain(c)
 		}
 	}
 
 	if l.showHelp {
 		if c.Shortcut(0, ui.KeyEscape) {
 			l.showHelp = false
-			if !l.editor.open && l.activeJobID == 0 {
-				l.input.Focus(c)
-			}
+			l.focusInputIfMain(c)
 		}
 	}
 
+	defer l.renderOverlays(c, t)
+
 	if l.editor.open {
 		l.editorView(c, t)
-		if l.showHelp {
-			l.helpOverlay(c, t)
-		}
 		return
 	}
 	if l.cmdEditor.open {
 		l.commandEditorView(c, t)
-		if l.showHelp {
-			l.helpOverlay(c, t)
-		}
 		return
 	}
 	if l.activeJobID != 0 {
 		l.jobView(c, t)
-		if l.showHelp {
-			l.helpOverlay(c, t)
-		}
 		return
 	}
 
-	if !l.showHelp {
+	if !l.showHelp && !l.showSettings {
 		if c.Shortcut(0, ui.KeyEscape) {
 			if l.query != "" {
 				l.query = ""
@@ -989,7 +1141,7 @@ func (l *launcher) view(c *ui.Context) {
 			ui.Divider(c)
 			ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 				l.resultsList(c, t)
-				if sel, ok := l.selectedEntry(); ok && (sel.Kind == kindPrompt || sel.Kind == kindSnippet || sel.Kind == kindSite || sel.Kind == kindApp || sel.Kind == kindJob || sel.Kind == kindRun || sel.Kind == kindCommand) {
+				if sel, ok := l.selectedEntry(); ok {
 					ui.Divider(c)
 					l.previewPane(c, t, sel, surface)
 				}
@@ -997,9 +1149,14 @@ func (l *launcher) view(c *ui.Context) {
 			ui.Divider(c)
 			l.footerBar(c, t, surface)
 		})
+}
 
+func (l *launcher) renderOverlays(c *ui.Context, t *ui.Theme) {
 	if l.showHelp {
 		l.helpOverlay(c, t)
+	}
+	if l.showSettings {
+		l.settingsOverlay(c, t)
 	}
 }
 
@@ -1313,7 +1470,7 @@ func (l *launcher) previewPane(c *ui.Context, t *ui.Theme, e entry, surface ui.C
 
 			if e.Kind == kindJob {
 				snap, ok := l.jobs.get(e.JobID)
-				out := e.Value
+				out := snap.Output
 				if ok && out == "" {
 					out = "(no output yet)"
 				}
@@ -1324,19 +1481,9 @@ func (l *launcher) previewPane(c *ui.Context, t *ui.Theme, e entry, surface ui.C
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 					fgBtn := ui.Button(c, "Foreground").Grow(1)
 					if fgBtn.Clicked() {
-						l.activeJobID = e.JobID
+						l.setActiveJobID(e.JobID)
 					}
-					saveBtn := ui.ButtonBase(c).
-						Label("Save command").
-						Tooltip("Bookmark command with description").
-						Padding(6, 8).
-						Radius(6).
-						Border(1, t.Border).
-						Background(t.Background).
-						Children(func() {
-							ui.Icon(c, iconBookmark).FontSize(13).TextColor(t.Text)
-						})
-					if saveBtn.Clicked() {
+					if iconActionButton(c, t, iconBookmark, "Save command", "Bookmark command with description", false) {
 						l.openSaveCommand(e.Title, 0)
 					}
 					if ok && snap.Status == jobRunning {
@@ -1345,30 +1492,10 @@ func (l *launcher) previewPane(c *ui.Context, t *ui.Theme, e entry, surface ui.C
 							l.jobs.cancel(e.JobID)
 						}
 					} else {
-						copyBtn := ui.ButtonBase(c).
-							Label("Copy output").
-							Tooltip(shortcutText("Copy output (Ctrl+Enter)")).
-							Padding(6, 8).
-							Radius(6).
-							Border(1, t.Border).
-							Background(t.Background).
-							Children(func() {
-								ui.Icon(c, iconCopy).FontSize(13).TextColor(t.Text)
-							})
-						if copyBtn.Clicked() {
+						if iconActionButton(c, t, iconCopy, "Copy output", shortcutText("Copy output (Ctrl+Enter)"), false) {
 							l.activate(false)
 						}
-						delBtn := ui.ButtonBase(c).
-							Label("Remove job").
-							Tooltip("Remove from list").
-							Padding(6, 8).
-							Radius(6).
-							Border(1, t.Border).
-							Background(t.Background).
-							Children(func() {
-								ui.Icon(c, iconTrash).FontSize(13).TextColor(t.TextMuted)
-							})
-						if delBtn.Clicked() {
+						if iconActionButton(c, t, iconTrash, "Remove job", "Remove from list", true) {
 							l.jobs.remove(e.JobID)
 						}
 					}
@@ -1389,43 +1516,13 @@ func (l *launcher) previewPane(c *ui.Context, t *ui.Theme, e entry, surface ui.C
 					if runBtn.Clicked() {
 						l.activate(true)
 					}
-					copyBtn := ui.ButtonBase(c).
-						Label("Copy command").
-						Tooltip("Copy command").
-						Padding(6, 8).
-						Radius(6).
-						Border(1, t.Border).
-						Background(t.Background).
-						Children(func() {
-							ui.Icon(c, iconCopy).FontSize(13).TextColor(t.Text)
-						})
-					if copyBtn.Clicked() {
+					if iconActionButton(c, t, iconCopy, "Copy command", "Copy command", false) {
 						l.activate(false)
 					}
-					editBtn := ui.ButtonBase(c).
-						Label("Edit command").
-						Tooltip("Edit name, command, or description").
-						Padding(6, 8).
-						Radius(6).
-						Border(1, t.Border).
-						Background(t.Background).
-						Children(func() {
-							ui.Icon(c, iconEdit).FontSize(13).TextColor(t.Text)
-						})
-					if editBtn.Clicked() {
+					if iconActionButton(c, t, iconEdit, "Edit command", "Edit name, command, or description", false) {
 						l.openEditCommand(e)
 					}
-					delBtn := ui.ButtonBase(c).
-						Label("Delete command").
-						Tooltip("Delete saved command").
-						Padding(6, 8).
-						Radius(6).
-						Border(1, t.Border).
-						Background(t.Background).
-						Children(func() {
-							ui.Icon(c, iconTrash).FontSize(13).TextColor(t.TextMuted)
-						})
-					if delBtn.Clicked() {
+					if iconActionButton(c, t, iconTrash, "Delete command", "Delete saved command", true) {
 						l.removeCommand(e)
 					}
 				})
@@ -1452,17 +1549,7 @@ func (l *launcher) previewPane(c *ui.Context, t *ui.Theme, e entry, surface ui.C
 					if openBtn.Clicked() {
 						l.activate(true)
 					}
-					copyBtn := ui.ButtonBase(c).
-						Label("Copy URL").
-						Tooltip(shortcutText("Copy URL (Ctrl+Enter)")).
-						Padding(6, 8).
-						Radius(6).
-						Border(1, t.Border).
-						Background(t.Background).
-						Children(func() {
-							ui.Icon(c, iconCopy).FontSize(13).TextColor(t.Text)
-						})
-					if copyBtn.Clicked() {
+					if iconActionButton(c, t, iconCopy, "Copy URL", shortcutText("Copy URL (Ctrl+Enter)"), false) {
 						l.activate(false)
 					}
 				})
@@ -1491,47 +1578,17 @@ func (l *launcher) previewPane(c *ui.Context, t *ui.Theme, e entry, surface ui.C
 				}
 
 				if l.paste.available() {
-					copyBtn := ui.ButtonBase(c).
-						Label("Copy only").
-						Tooltip(shortcutText("Copy to clipboard (Ctrl+Enter)")).
-						Padding(6, 8).
-						Radius(6).
-						Border(1, t.Border).
-						Background(t.Background).
-						Children(func() {
-							ui.Icon(c, iconCopy).FontSize(13).TextColor(t.Text)
-						})
-					if copyBtn.Clicked() {
+					if iconActionButton(c, t, iconCopy, "Copy only", shortcutText("Copy to clipboard (Ctrl+Enter)"), false) {
 						l.activate(false)
 					}
 				}
 
 				if e.Kind == kindPrompt {
-					editBtn := ui.ButtonBase(c).
-						Label("Edit prompt").
-						Tooltip("Edit prompt").
-						Padding(6, 8).
-						Radius(6).
-						Border(1, t.Border).
-						Background(t.Background).
-						Children(func() {
-							ui.Icon(c, iconEdit).FontSize(13).TextColor(t.Text)
-						})
-					if editBtn.Clicked() {
+					if iconActionButton(c, t, iconEdit, "Edit prompt", "Edit prompt", false) {
 						l.openEditPrompt(e)
 					}
 					if !e.ReadOnly {
-						delBtn := ui.ButtonBase(c).
-							Label("Delete prompt").
-							Tooltip("Delete prompt").
-							Padding(6, 8).
-							Radius(6).
-							Border(1, t.Border).
-							Background(t.Background).
-							Children(func() {
-								ui.Icon(c, iconTrash).FontSize(13).TextColor(t.TextMuted)
-							})
-						if delBtn.Clicked() {
+						if iconActionButton(c, t, iconTrash, "Delete prompt", "Delete prompt", true) {
 							l.removePrompt(e)
 						}
 					}

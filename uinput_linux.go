@@ -30,6 +30,9 @@ const (
 	keyLeftCtrl = 29
 	keyV        = 47
 	busUSB      = 0x03
+
+	uinputAttachDelay  = 200 * time.Millisecond
+	uinputKeyHoldDelay = 15 * time.Millisecond
 )
 
 func uinputWritable() bool {
@@ -37,10 +40,10 @@ func uinputWritable() bool {
 }
 
 type uinputDevice struct {
-	mu       sync.Mutex
-	f        *os.File
-	created  bool
-	warmOnce sync.Once
+	mu      sync.Mutex
+	f       *os.File
+	created bool
+	warming bool
 }
 
 var embeddedUinput uinputDevice
@@ -93,7 +96,7 @@ func (d *uinputDevice) ensureOpen() error {
 	d.f = f
 	d.created = true
 	// Give the compositor/libinput a moment to attach the newly created virtual keyboard.
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(uinputAttachDelay)
 	return nil
 }
 
@@ -103,8 +106,26 @@ func (d *uinputDevice) emit(evType, code uint16, value int32) error {
 	binary.LittleEndian.PutUint16(buf[16:18], evType)
 	binary.LittleEndian.PutUint16(buf[18:20], code)
 	binary.LittleEndian.PutUint32(buf[20:24], uint32(value))
-	_, err := d.f.Write(buf[:])
-	return err
+	n, err := d.f.Write(buf[:])
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return fmt.Errorf("short uinput write: %d/%d bytes", n, len(buf))
+	}
+	return nil
+}
+
+func (d *uinputDevice) resetLocked() {
+	if d.f == nil {
+		return
+	}
+	if d.created {
+		_, _, _ = unix.Syscall(unix.SYS_IOCTL, d.f.Fd(), uiDevDestroy, 0)
+		d.created = false
+	}
+	_ = d.f.Close()
+	d.f = nil
 }
 
 func (d *uinputDevice) syn() error {
@@ -130,12 +151,14 @@ func (d *uinputDevice) sendCtrlV() error {
 	}
 	for _, ev := range seq {
 		if err := d.emit(evKey, ev.code, ev.value); err != nil {
+			d.resetLocked()
 			return err
 		}
 		if err := d.syn(); err != nil {
+			d.resetLocked()
 			return err
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(uinputKeyHoldDelay)
 	}
 	return nil
 }
@@ -143,32 +166,36 @@ func (d *uinputDevice) sendCtrlV() error {
 func (d *uinputDevice) close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.f == nil {
-		return
-	}
-	if d.created {
-		_, _, _ = unix.Syscall(unix.SYS_IOCTL, d.f.Fd(), uiDevDestroy, 0)
-		d.created = false
-	}
-	_ = d.f.Close()
-	d.f = nil
+	d.resetLocked()
 }
 
 func warmUinput() {
 	if !uinputWritable() {
 		return
 	}
-	embeddedUinput.warmOnce.Do(func() {
-		go func() {
-			embeddedUinput.mu.Lock()
-			defer embeddedUinput.mu.Unlock()
-			_ = embeddedUinput.ensureOpen()
+	embeddedUinput.mu.Lock()
+	if embeddedUinput.created || embeddedUinput.warming {
+		embeddedUinput.mu.Unlock()
+		return
+	}
+	embeddedUinput.warming = true
+	embeddedUinput.mu.Unlock()
+	go func() {
+		embeddedUinput.mu.Lock()
+		defer func() {
+			embeddedUinput.warming = false
+			embeddedUinput.mu.Unlock()
 		}()
-	})
+		_ = embeddedUinput.ensureOpen()
+	}()
 }
 
 func sendUinputCtrlV() error {
 	return embeddedUinput.sendCtrlV()
+}
+
+func sendOsascriptPastePath(string) error {
+	return fmt.Errorf("osascript paste is only supported on darwin")
 }
 
 func closeUinput() {

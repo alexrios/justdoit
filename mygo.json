@@ -1,10 +1,14 @@
 {
   "name": "Just Do it!",
   "identifier": "dev.alexrios.jdi",
+  "icon": "resources/icon.png",
   "out": "build",
   "macos": {
+    "signingIdentity": "Developer ID Application: Alex Rios (6334YZ8ZTD)",
+    "entitlements": "resources/entitlements.plist",
     "infoPlist": {
-      "LSUIElement": true
+      "LSUIElement": true,
+      "NSAppleEventsUsageDescription": "Just Do it! uses System Events to paste snippets and prompts into the active app."
     }
   }
 }

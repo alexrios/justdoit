@@ -17,9 +17,16 @@ func sendUinputCtrlV() error {
 }
 
 func sendOsascriptPaste() error {
-	osascript, err := exec.LookPath("osascript")
-	if err != nil {
-		return fmt.Errorf("osascript not found: %w", err)
+	return sendOsascriptPastePath("")
+}
+
+func sendOsascriptPastePath(osascript string) error {
+	if osascript == "" {
+		var err error
+		osascript, err = exec.LookPath("osascript")
+		if err != nil {
+			return fmt.Errorf("osascript not found: %w", err)
+		}
 	}
 	cmd := exec.Command(osascript, "-e", `tell application "System Events" to keystroke "v" using command down`)
 	if out, err := cmd.CombinedOutput(); err != nil {

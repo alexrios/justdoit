@@ -48,9 +48,7 @@ func (l *launcher) helpOverlay(c *ui.Context, t *ui.Theme) {
 								})
 							if closeBtn.Clicked() {
 								l.showHelp = false
-								if !l.editor.open && l.activeJobID == 0 {
-									l.input.Focus(c)
-								}
+								l.focusInputIfMain(c)
 							}
 						})
 
@@ -95,9 +93,7 @@ func (l *launcher) helpOverlay(c *ui.Context, t *ui.Theme) {
 					})
 				if card.PressedOutside() || card.OverlayShortcut(0, ui.KeyEscape) || card.OverlayShortcut(ui.Ctrl, ui.KeyH) {
 					l.showHelp = false
-					if !l.editor.open && l.activeJobID == 0 {
-						l.input.Focus(c)
-					}
+					l.focusInputIfMain(c)
 				}
 			})
 	})

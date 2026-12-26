@@ -75,9 +75,17 @@ func (s *frecencyStore) load() error {
 			continue
 		}
 		cur, exists := s.records[id]
-		if !exists || rec.LastUsed.After(cur.LastUsed) || rec.Count > cur.Count {
+		if !exists {
 			s.records[id] = rec
+			continue
 		}
+		if rec.Count > cur.Count {
+			cur.Count = rec.Count
+		}
+		if rec.LastUsed.After(cur.LastUsed) {
+			cur.LastUsed = rec.LastUsed
+		}
+		s.records[id] = cur
 	}
 	return nil
 }
@@ -122,12 +130,7 @@ func (s *frecencyStore) saveSnapshot(seq int64, snap map[string]usageRecord) err
 		return err
 	}
 	data = append(data, '\n')
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeFileAtomic(s.path, data, 0o600); err != nil {
 		return err
 	}
 	s.lastSavedSeq = seq

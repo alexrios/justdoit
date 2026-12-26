@@ -35,7 +35,7 @@ func jobStatusColors(t *ui.Theme, s jobStatus) (bg, fg ui.Color) {
 }
 
 func (l *launcher) sendJobToBackground() {
-	l.activeJobID = 0
+	l.setActiveJobID(0)
 	l.modeIdx = int(modeRun)
 	l.rebuildAll()
 	l.applyFilter()
@@ -43,11 +43,21 @@ func (l *launcher) sendJobToBackground() {
 }
 
 func (l *launcher) jobView(c *ui.Context, t *ui.Theme) {
-	snap, ok := l.jobs.get(l.activeJobID)
+	var (
+		knownGen  uint64
+		cachedOut string
+	)
+	if l.lastJobID == l.activeJobID {
+		knownGen = l.lastJobGen
+		cachedOut = l.lastJobOut
+	}
+	snap, gen, ok := l.jobs.getIfChanged(l.activeJobID, knownGen, cachedOut)
 	if !ok {
+		l.lastJobID, l.lastJobGen, l.lastJobOut = 0, 0, ""
 		l.sendJobToBackground()
 		return
 	}
+	l.lastJobID, l.lastJobGen, l.lastJobOut = snap.ID, gen, snap.Output
 
 	if c.Shortcut(0, ui.KeyEscape) {
 		l.sendJobToBackground()
@@ -67,14 +77,7 @@ func (l *launcher) jobView(c *ui.Context, t *ui.Theme) {
 		c.After(250 * time.Millisecond)
 	}
 
-	bg := t.Background
-	borderCol := t.Border
-	if !c.Preferences().ReduceTransparency && !c.Vibrancy() {
-		bg = t.Background.Alpha(0.78)
-		if t.Dark {
-			borderCol = ui.RGBA(255, 255, 255, 0.14)
-		}
-	}
+	bg, borderCol := modalPanelColors(c, t)
 
 	badgeBg, badgeFg := jobStatusColors(t, snap.Status)
 	statusLabel := snap.Status.label()
@@ -176,7 +179,7 @@ func (l *launcher) jobView(c *ui.Context, t *ui.Theme) {
 					if rerunBtn.Clicked() {
 						newID := l.jobs.start(snap.Command)
 						if newID > 0 {
-							l.activeJobID = newID
+							l.setActiveJobID(newID)
 						}
 					}
 					backBtn := ui.Button(c, "Back")
